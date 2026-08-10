@@ -2,6 +2,7 @@ import "./style.css";
 
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
+import { CanvasCursorDecorationAnimator, hasPrimaryCursorRowMove } from "./decoration";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import {
   CompositionInput,
@@ -24,6 +25,7 @@ function element<Type extends Element>(selector: string, constructor: { new (): 
 
 const frame = element("#editor-frame", HTMLElement);
 const canvas = element("#nvim-grid", HTMLCanvasElement);
+const cursorDecorationCanvas = element("#nvim-cursor-decoration-layer", HTMLCanvasElement);
 const scrollCanvas = element("#nvim-scroll-layer", HTMLCanvasElement);
 const cursorCanvas = element("#nvim-cursor-layer", HTMLCanvasElement);
 const input = element("#nvim-input", HTMLTextAreaElement);
@@ -40,6 +42,7 @@ const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
 const scrollTracker = new RedrawScrollTracker();
 const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
+const cursorDecorationAnimator = new CanvasCursorDecorationAnimator(canvas, cursorDecorationCanvas);
 const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, (rows, metrics, scroll) =>
   cursorAnimator.shiftViewport(rows, metrics, scroll),
 );
@@ -109,6 +112,7 @@ function render(): void {
   renderFrame = null;
   const snapshot = renderer.render(gridState);
   lastRenderedRevision = snapshot.revision;
+  cursorDecorationAnimator.commit();
   scrollAnimator.commit(renderer.metrics);
   cursorAnimator.commit(
     renderer.metrics,
@@ -135,6 +139,7 @@ function renderPendingState(): void {
 function updateViewport(): GridDimensions {
   const bounds = frame.getBoundingClientRect();
   const dimensions = renderer.updateViewport(bounds.width, bounds.height);
+  cursorDecorationAnimator.resize();
   scrollAnimator.resize();
   cursorAnimator.resize();
   sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
@@ -327,6 +332,7 @@ input.addEventListener("focus", () => {
 });
 input.addEventListener("blur", () => {
   renderer.setFocused(false);
+  cursorDecorationAnimator.cancel();
   cursorAnimator.cancel();
   scheduleRender();
   sendWhenReady((active) => active.focus(false));
@@ -337,12 +343,15 @@ resizeObserver.observe(frame);
 
 scrollAnimator.setReducedMotion(reducedMotion.matches);
 cursorAnimator.setReducedMotion(reducedMotion.matches);
+cursorDecorationAnimator.setReducedMotion(reducedMotion.matches);
 reducedMotion.addEventListener("change", (event) => {
+  cursorDecorationAnimator.setReducedMotion(event.matches);
   scrollAnimator.setReducedMotion(event.matches);
   cursorAnimator.setReducedMotion(event.matches);
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    cursorDecorationAnimator.cancel();
     scrollAnimator.cancel();
     cursorAnimator.cancel();
   }
@@ -373,15 +382,33 @@ async function start(): Promise<void> {
       const commits = redrawBatcher.push(message.events);
       for (const events of commits) {
         const scrollDecision = scrollTracker.observe(events);
+        const cursorDecorationMove =
+          !scrollDecision.cancelAnimation &&
+          scrollDecision.scroll === null &&
+          scrollDecision.damage.length > 0 &&
+          scrollCanvas.dataset.scrollState === "idle" &&
+          hasPrimaryCursorRowMove(events, gridState.cursor);
         if (scrollDecision.cancelAnimation) {
+          cursorDecorationAnimator.cancel();
           scrollAnimator.cancel();
         } else if (scrollDecision.scroll !== null) {
+          cursorDecorationAnimator.cancel();
           if (gridState.revision !== lastRenderedRevision && !scrollAnimator.hasPendingAnimation) {
             renderPendingState();
           }
           scrollAnimator.prepare(scrollDecision.scroll, renderer.metrics);
-        } else if (scrollDecision.damage.length > 0) {
-          scrollAnimator.invalidate(scrollDecision.damage);
+        } else {
+          if (scrollCanvas.dataset.scrollState !== "idle") {
+            cursorDecorationAnimator.cancel();
+          } else if (cursorDecorationMove) {
+            if (gridState.revision !== lastRenderedRevision) {
+              renderPendingState();
+            }
+            cursorDecorationAnimator.prepare();
+          }
+          if (scrollDecision.damage.length > 0) {
+            scrollAnimator.invalidate(scrollDecision.damage);
+          }
         }
         gridState.applyRedraw(events);
       }
@@ -399,6 +426,7 @@ async function start(): Promise<void> {
     onExit: (message) => {
       redrawBatcher.reset();
       scrollTracker.reset();
+      cursorDecorationAnimator.cancel();
       scrollAnimator.cancel();
       cursorAnimator.cancel();
       setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
@@ -413,6 +441,7 @@ void start().catch((error: unknown) => showFailure(error instanceof Error ? erro
 
 window.addEventListener("beforeunload", () => {
   resizeObserver.disconnect();
+  cursorDecorationAnimator.destroy();
   scrollAnimator.destroy();
   cursorAnimator.destroy();
   connection?.close();

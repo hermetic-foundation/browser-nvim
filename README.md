@@ -45,7 +45,9 @@ authoritative redraw. It snaps directly to that redraw for reduced motion,
 resizes, unsupported horizontal copies, and structurally incompatible updates.
 Cursor cells use a separate 150 ms spring that composes with the viewport's
 moving coordinate frame, so ordinary movement and wheel-driven cursor changes
-remain continuous without delaying Neovim's authoritative state.
+remain continuous without delaying Neovim's authoritative state. Cursor-linked
+grid decorations such as `CursorLine` and relative line numbers cross-fade while
+the cursor moves, so configured redraws do not visually jump ahead of it.
 
 Sessions start with `scrolloff=5`, so cursor-follow scrolling begins five lines
 before the top or bottom edge instead of waiting for the cursor to reach it.

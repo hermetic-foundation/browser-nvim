@@ -153,6 +153,7 @@ textarea {
 }
 
 #nvim-grid,
+#nvim-cursor-decoration-layer,
 #nvim-scroll-layer,
 #nvim-cursor-layer {
   display: block;
@@ -165,6 +166,7 @@ textarea {
   outline: none;
 }
 
+#nvim-cursor-decoration-layer,
 #nvim-scroll-layer,
 #nvim-cursor-layer {
   position: absolute;
@@ -172,8 +174,16 @@ textarea {
   pointer-events: none;
 }
 
-#nvim-scroll-layer {
+#nvim-cursor-decoration-layer {
   z-index: 1;
+}
+
+#nvim-cursor-decoration-layer[hidden] {
+  display: none;
+}
+
+#nvim-scroll-layer {
+  z-index: 2;
 }
 
 #nvim-scroll-layer[hidden] {
@@ -181,12 +191,12 @@ textarea {
 }
 
 #nvim-cursor-layer {
-  z-index: 2;
+  z-index: 3;
 }
 
 .input-proxy {
   position: absolute;
-  z-index: 3;
+  z-index: 4;
   top: 0;
   left: 0;
   width: 2px;
@@ -217,7 +227,7 @@ textarea {
 
 .connection-overlay {
   position: absolute;
-  z-index: 4;
+  z-index: 5;
   inset: 0;
   display: grid;
   align-content: center;
