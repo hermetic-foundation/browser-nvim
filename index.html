@@ -3,15 +3,55 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101418" />
+    <meta name="theme-color" content="#0b0f12" />
     <title>browser.nvim</title>
   </head>
   <body>
-    <main id="app">
-      <h1>browser.nvim</h1>
-      <p>Browser UI workspace ready.</p>
+    <main id="app" class="app-shell">
+      <header class="app-bar">
+        <h1 class="brand" aria-label="browser.nvim">
+          <span class="brand-mark" aria-hidden="true">N</span>
+          <span class="brand-name">browser<span>.nvim</span></span>
+        </h1>
+        <div class="session-status" id="session-status" data-state="starting" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-label">Starting Neovim</span>
+        </div>
+        <div class="session-meta" aria-label="Editor session details">
+          <span id="mode-label">—</span>
+          <span class="meta-divider" aria-hidden="true"></span>
+          <span id="size-label">— × —</span>
+        </div>
+      </header>
+
+      <section class="editor-frame" id="editor-frame" aria-label="Neovim editor">
+        <canvas id="nvim-grid" data-testid="nvim-grid" aria-hidden="true"></canvas>
+        <textarea
+          id="nvim-input"
+          data-testid="nvim-input"
+          class="input-proxy"
+          aria-label="Neovim keyboard input"
+          aria-describedby="input-help"
+          aria-controls="screen-reader-grid"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          rows="1"
+        ></textarea>
+        <pre id="screen-reader-grid" data-testid="screen-reader-grid" class="screen-reader-grid" aria-label="Neovim screen contents"></pre>
+        <div class="connection-overlay" id="connection-overlay">
+          <span class="loading-glyph" aria-hidden="true"></span>
+          <p id="overlay-message">Attaching to Neovim’s UI API…</p>
+        </div>
+      </section>
+
+      <footer class="app-footer" id="input-help">
+        <span>Click the editor to focus</span>
+        <span class="footer-protocol">ext_linegrid · MessagePack-RPC · no TTY</span>
+      </footer>
     </main>
+    <noscript>browser.nvim requires JavaScript.</noscript>
     <script type="module" src="/client/main.ts"></script>
   </body>
 </html>
-

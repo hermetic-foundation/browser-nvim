@@ -1,4 +1,355 @@
 import "./style.css";
 
-document.documentElement.dataset.browserNvim = "ready";
+import { connectNvim, type NvimConnection } from "./connection";
+import { NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
+import {
+  CompositionInput,
+  formatMouseModifiers,
+  isBrowserPasteShortcut,
+  pointerActionToNvim,
+  pointerButtonToNvim,
+  wheelToNvim,
+} from "./input";
+import { CanvasGridRenderer, type GridDimensions } from "./renderer";
 
+function element<Type extends Element>(selector: string, constructor: { new (): Type }): Type {
+  const value = document.querySelector(selector);
+  if (!(value instanceof constructor)) {
+    throw new Error(`Required element is missing: ${selector}`);
+  }
+  return value;
+}
+
+const frame = element("#editor-frame", HTMLElement);
+const canvas = element("#nvim-grid", HTMLCanvasElement);
+const input = element("#nvim-input", HTMLTextAreaElement);
+const mirror = element("#screen-reader-grid", HTMLPreElement);
+const status = element("#session-status", HTMLElement);
+const statusLabel = element("#status-label", HTMLElement);
+const modeLabel = element("#mode-label", HTMLElement);
+const sizeLabel = element("#size-label", HTMLElement);
+const overlay = element("#connection-overlay", HTMLElement);
+const overlayMessage = element("#overlay-message", HTMLElement);
+
+const gridState = new NvimGridState();
+const renderer = new CanvasGridRenderer(canvas);
+const composition = new CompositionInput();
+
+let connection: NvimConnection | null = null;
+let lastRequestedSize: GridDimensions | null = null;
+let renderFrame: number | null = null;
+let resizeFrame: number | null = null;
+let activePointer: { readonly id: number; readonly button: "left" | "middle" | "right" } | null = null;
+let lastVisualBell = 0;
+
+function setStatus(state: "starting" | "ready" | "error" | "closed", label: string): void {
+  status.dataset.state = state;
+  statusLabel.textContent = label;
+}
+
+function showFailure(message: string): void {
+  setStatus("error", "Connection failed");
+  overlay.dataset.state = "error";
+  overlay.hidden = false;
+  overlayMessage.textContent = message;
+}
+
+function sendWhenReady(action: (activeConnection: NvimConnection) => void): void {
+  if (connection?.state !== "ready") {
+    return;
+  }
+  try {
+    action(connection);
+  } catch (error: unknown) {
+    showFailure(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function positionInput(snapshot: NvimUiSnapshot): void {
+  const cursor = snapshot.cursor;
+  if (cursor?.grid !== PRIMARY_GRID_ID) {
+    return;
+  }
+  const metrics = renderer.metrics;
+  input.style.transform = `translate(${String(cursor.column * metrics.cellWidth)}px, ${String(cursor.row * metrics.lineHeight)}px)`;
+}
+
+function publishSnapshot(snapshot: NvimUiSnapshot): void {
+  mirror.textContent = snapshot.primaryText;
+  const modeName = snapshot.mode.current?.name ?? snapshot.mode.name ?? "normal";
+  modeLabel.textContent = modeName.toUpperCase();
+  const grid = snapshot.primaryGrid;
+  if (grid !== null) {
+    sizeLabel.textContent = `${String(grid.width)} × ${String(grid.height)}`;
+  }
+  canvas.dataset.mouse = snapshot.mouseEnabled ? "enabled" : "disabled";
+  positionInput(snapshot);
+
+  if (snapshot.visualBellCount > lastVisualBell) {
+    frame.classList.remove("visual-bell");
+    void frame.offsetWidth;
+    frame.classList.add("visual-bell");
+    lastVisualBell = snapshot.visualBellCount;
+  }
+}
+
+function render(): void {
+  renderFrame = null;
+  publishSnapshot(renderer.render(gridState));
+}
+
+function scheduleRender(): void {
+  if (renderFrame === null) {
+    renderFrame = requestAnimationFrame(render);
+  }
+}
+
+function updateViewport(): GridDimensions {
+  const bounds = frame.getBoundingClientRect();
+  const dimensions = renderer.updateViewport(bounds.width, bounds.height);
+  sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
+  scheduleRender();
+
+  if (
+    connection?.state === "ready" &&
+    (lastRequestedSize?.columns !== dimensions.columns || lastRequestedSize.rows !== dimensions.rows)
+  ) {
+    connection.resize(dimensions.columns, dimensions.rows);
+    lastRequestedSize = dimensions;
+  }
+  return dimensions;
+}
+
+function scheduleResize(): void {
+  if (resizeFrame === null) {
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      updateViewport();
+    });
+  }
+}
+
+function focusEditor(): void {
+  input.focus({ preventScroll: true });
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  focusEditor();
+  const button = pointerButtonToNvim(event.button);
+  if (!event.isPrimary || activePointer !== null || !gridState.mouseEnabled || button === null) {
+    event.preventDefault();
+    return;
+  }
+  const action = pointerActionToNvim(event);
+  if (action === null) {
+    return;
+  }
+  activePointer = { id: event.pointerId, button };
+  canvas.setPointerCapture(event.pointerId);
+  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  sendWhenReady((active) =>
+    active.mouse({
+      button,
+      action,
+      modifiers: formatMouseModifiers(event),
+      grid: 0,
+      row: point.row,
+      column: point.column,
+    }),
+  );
+  event.preventDefault();
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (!gridState.mouseEnabled || activePointer?.id !== event.pointerId) {
+    return;
+  }
+  const action = pointerActionToNvim(event);
+  if (action !== "drag") {
+    return;
+  }
+  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  sendWhenReady((active) =>
+    active.mouse({
+      button: activePointer?.button ?? "left",
+      action,
+      modifiers: formatMouseModifiers(event),
+      grid: 0,
+      row: point.row,
+      column: point.column,
+    }),
+  );
+  event.preventDefault();
+});
+
+function releasePointer(event: PointerEvent): void {
+  if (activePointer?.id !== event.pointerId) {
+    return;
+  }
+  const button = activePointer.button;
+  activePointer = null;
+  if (!gridState.mouseEnabled || button === null) {
+    return;
+  }
+  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  sendWhenReady((active) =>
+    active.mouse({
+      button,
+      action: "release",
+      modifiers: formatMouseModifiers(event),
+      grid: 0,
+      row: point.row,
+      column: point.column,
+    }),
+  );
+  event.preventDefault();
+}
+
+canvas.addEventListener("pointerup", releasePointer);
+canvas.addEventListener("pointercancel", releasePointer);
+canvas.addEventListener("lostpointercapture", releasePointer);
+canvas.addEventListener(
+  "wheel",
+  (event) => {
+    if (!gridState.mouseEnabled) {
+      return;
+    }
+    const action = wheelToNvim(event.deltaX, event.deltaY);
+    if (action === null) {
+      return;
+    }
+    const point = renderer.pointFromClient(event.clientX, event.clientY);
+    sendWhenReady((active) =>
+      active.mouse({
+        button: "wheel",
+        action,
+        modifiers: formatMouseModifiers(event),
+        grid: 0,
+        row: point.row,
+        column: point.column,
+      }),
+    );
+    event.preventDefault();
+  },
+  { passive: false },
+);
+canvas.addEventListener("contextmenu", (event) => {
+  if (gridState.mouseEnabled) {
+    event.preventDefault();
+  }
+});
+
+input.addEventListener("keydown", (event) => {
+  if (isBrowserPasteShortcut(event)) {
+    return;
+  }
+  const keys = composition.keydown(event);
+  if (keys !== null) {
+    event.preventDefault();
+    sendWhenReady((active) => active.input(keys));
+  }
+});
+
+input.addEventListener("beforeinput", (event) => {
+  const result = composition.beforeInput(event);
+  if (result.preventDefault) {
+    event.preventDefault();
+    input.value = "";
+  }
+  if (result.keys !== null) {
+    const keys = result.keys;
+    sendWhenReady((active) => active.input(keys));
+  }
+});
+
+input.addEventListener("input", () => {
+  if (!composition.isComposing && input.value.length > 0) {
+    const value = composition.inputFallback(input.value);
+    input.value = "";
+    if (value !== null) {
+      sendWhenReady((active) => active.input(value));
+    }
+  }
+});
+
+input.addEventListener("compositionstart", () => composition.compositionStart());
+input.addEventListener("compositionend", (event) => {
+  const keys = composition.compositionEnd(event.data);
+  input.value = "";
+  if (keys !== null) {
+    sendWhenReady((active) => active.input(keys));
+  }
+});
+
+input.addEventListener("paste", (event) => {
+  const text = event.clipboardData?.getData("text/plain");
+  if (text !== undefined) {
+    event.preventDefault();
+    input.value = "";
+    sendWhenReady((active) => active.paste(text));
+  }
+});
+
+input.addEventListener("focus", () => {
+  renderer.setFocused(true);
+  scheduleRender();
+  sendWhenReady((active) => active.focus(true));
+});
+input.addEventListener("blur", () => {
+  renderer.setFocused(false);
+  scheduleRender();
+  sendWhenReady((active) => active.focus(false));
+});
+
+const resizeObserver = new ResizeObserver(scheduleResize);
+resizeObserver.observe(frame);
+
+async function start(): Promise<void> {
+  await document.fonts.ready;
+  const initialSize = updateViewport();
+  lastRequestedSize = initialSize;
+  document.documentElement.dataset.browserNvim = "ready";
+
+  if (new URLSearchParams(location.search).has("manual")) {
+    setStatus("starting", "Manual session mode");
+    return;
+  }
+
+  connection = connectNvim({
+    columns: initialSize.columns,
+    rows: initialSize.rows,
+    onStarting: () => setStatus("starting", "Attaching to Neovim"),
+    onReady: (message) => {
+      setStatus("ready", `Neovim ${String(message.version.major)}.${String(message.version.minor)}.${String(message.version.patch)}`);
+      overlay.hidden = true;
+      updateViewport();
+      focusEditor();
+    },
+    onRedraw: (message) => {
+      if (gridState.applyRedraw(message.events) !== null) {
+        scheduleRender();
+      }
+    },
+    onError: (message) => {
+      if (message.fatal) {
+        showFailure(message.message);
+      } else {
+        statusLabel.textContent = message.message;
+      }
+    },
+    onExit: (message) => {
+      setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
+      overlay.dataset.state = "error";
+      overlay.hidden = false;
+      overlayMessage.textContent = "The Neovim session has ended. Reload to start another session.";
+    },
+  });
+}
+
+void start().catch((error: unknown) => showFailure(error instanceof Error ? error.message : String(error)));
+
+window.addEventListener("beforeunload", () => {
+  resizeObserver.disconnect();
+  connection?.close();
+});
+window.addEventListener("resize", scheduleResize);
