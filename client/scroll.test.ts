@@ -116,6 +116,36 @@ describe("redraw scroll tracking", () => {
     ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: false });
   });
 
+  it("does not reuse a cursor from a destroyed primary grid for semantic scrolling", () => {
+    const tracker = new RedrawScrollTracker();
+
+    tracker.observe([
+      ["grid_cursor_goto", [1, 2, 0]],
+      ["grid_destroy", [1]],
+      ["flush", []],
+    ]);
+    tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["line 002"]], false],
+          [1, 2, 0, [["stale cursor", 0, 10]], false],
+          [1, 3, 0, [["line 004"]], false],
+          [1, 4, 0, [["line 005"]], false],
+        ],
+        ["win_viewport", [2, 1000, 1, 5, 3, 0, 200, 1]],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: null,
+      damage: [],
+      cancelAnimation: true,
+    });
+  });
+
   it("uses semantic viewport deltas when a configured UI repaints instead of copying rows", () => {
     const tracker = new RedrawScrollTracker();
     tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);

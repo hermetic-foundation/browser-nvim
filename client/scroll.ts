@@ -467,6 +467,7 @@ export class RedrawScrollTracker {
           this.pending.invalid = true;
           this.pending.scroll = null;
           if (eventName === "grid_destroy") {
+            this.pending.cursorRow = null;
             this.primaryColumns = null;
             this.primaryRows = null;
             this.primaryCursorRow = null;
