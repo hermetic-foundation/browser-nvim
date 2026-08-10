@@ -29,6 +29,16 @@ async function populateScrollableBuffer(page: Page): Promise<void> {
   await expect(page.getByTestId("nvim-scroll-layer")).toHaveAttribute("data-scroll-state", "idle");
 }
 
+async function runNvimCommand(page: Page, command: string, marker: string): Promise<void> {
+  const mirror = page.getByTestId("screen-reader-grid");
+  await page.keyboard.press(":");
+  await page.keyboard.insertText(command);
+  await expect.poll(() => mirror.textContent()).toContain(marker);
+  await page.getByTestId("nvim-input").focus();
+  await page.keyboard.press("Enter");
+  await page.clock.runFor(20);
+}
+
 async function scrollLayerPixels(page: Page): Promise<{
   readonly frameCount: number;
   readonly hash: number;
@@ -63,6 +73,38 @@ async function scrollLayerPixels(page: Page): Promise<{
       nonTransparentPixels,
       offset: Number(canvas.dataset.scrollOffset ?? "0"),
     };
+  });
+}
+
+async function magentaBand(page: Page, testId: "nvim-grid" | "nvim-scroll-layer"): Promise<{
+  readonly count: number;
+  readonly minY: number | null;
+  readonly maxY: number | null;
+  readonly pixelRatio: number;
+}> {
+  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const pixelRatio = canvas.width / bounds.width;
+    const scanWidth = Math.min(canvas.width, Math.ceil(100 * pixelRatio));
+    const pixels = context.getImageData(0, 0, scanWidth, canvas.height).data;
+    let count = 0;
+    let minY: number | null = null;
+    let maxY: number | null = null;
+    for (let y = 0; y < canvas.height; y += 1) {
+      for (let x = 0; x < scanWidth; x += 1) {
+        const index = (y * scanWidth + x) * 4;
+        if ((pixels[index] ?? 0) > 240 && (pixels[index + 1] ?? 0) < 20 && (pixels[index + 2] ?? 0) > 240) {
+          count += 1;
+          minY ??= y;
+          maxY = y;
+        }
+      }
+    }
+    return { count, minY, maxY, pixelRatio };
   });
 }
 
@@ -224,6 +266,13 @@ test("animates a real Neovim grid scroll with deterministic spring frames", asyn
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
+  await runNvimCommand(page, "highlight ScrollProbe guifg=#00ff00 guibg=#ff00ff", "ScrollProbe");
+  await runNvimCommand(
+    page,
+    "lua local ns=vim.api.nvim_create_namespace('scroll-probe'); vim.api.nvim_buf_set_extmark(0,ns,29,0,{line_hl_group='ScrollProbe'})",
+    "scroll-probe",
+  );
+  await expect.poll(async () => (await magentaBand(page, "nvim-grid")).count).toBe(0);
 
   const scrollLayer = page.getByTestId("nvim-scroll-layer");
   const mirror = page.getByTestId("screen-reader-grid");
@@ -256,12 +305,29 @@ test("animates a real Neovim grid scroll with deterministic spring frames", asyn
   expect(intermediateFrame.offset).toBeGreaterThan(-10);
   expect(intermediateFrame.nonTransparentPixels).toBeGreaterThan(0);
   expect(intermediateFrame.hash).not.toBe(firstFrame.hash);
+  const firstProbeBand = await magentaBand(page, "nvim-scroll-layer");
+  expect(firstProbeBand.count).toBeGreaterThan(100);
+  expect(firstProbeBand.minY).not.toBeNull();
+  const expectedProbeY = Math.round((29 + intermediateFrame.offset) * 20 * firstProbeBand.pixelRatio);
+  expect(Math.abs((firstProbeBand.minY ?? 0) - expectedProbeY)).toBeLessThanOrEqual(2);
+
+  await page.clock.runFor(16);
+  const secondProbeBand = await magentaBand(page, "nvim-scroll-layer");
+  expect(secondProbeBand.count).toBeGreaterThan(100);
+  expect(secondProbeBand.minY).not.toBeNull();
+  const probeTravel = (firstProbeBand.minY ?? 0) - (secondProbeBand.minY ?? 0);
+  expect(probeTravel).toBeGreaterThan(0);
+  expect(probeTravel).toBeLessThan(20 * secondProbeBand.pixelRatio);
 
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
   await expect(scrollLayer).toBeHidden();
   expect(Number((await scrollLayer.getAttribute("data-last-scroll-frame-count")) ?? "0")).toBeGreaterThan(2);
   await expect.poll(() => mirror.textContent()).toMatch(/^line 011/);
+  const finalProbeBand = await magentaBand(page, "nvim-grid");
+  expect(finalProbeBand.count).toBeGreaterThan(100);
+  const expectedFinalProbeY = Math.round(19 * 20 * finalProbeBand.pixelRatio);
+  expect(Math.abs((finalProbeBand.minY ?? 0) - expectedFinalProbeY)).toBeLessThanOrEqual(2);
 });
 
 test("keeps the cursor synchronized across an interrupted Neovim scroll", async ({ page }) => {
@@ -303,7 +369,9 @@ test("keeps the cursor synchronized across an interrupted Neovim scroll", async 
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
   await page.clock.runFor(20);
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 2));
-  expect(Number(await scrollLayer.getAttribute("data-scroll-cursor-offset"))).toBeGreaterThan(0);
+  const interruptedCursorOffset = Number(await scrollLayer.getAttribute("data-scroll-cursor-offset"));
+  expect(interruptedCursorOffset).toBeGreaterThan(1);
+  expect(interruptedCursorOffset).toBeLessThanOrEqual(2);
 
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
