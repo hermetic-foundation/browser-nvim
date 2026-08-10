@@ -1,4 +1,4 @@
-import { PRIMARY_GRID_ID, type GridCursor } from "./grid";
+import { PRIMARY_GRID_ID } from "./grid";
 import type { RendererMetrics } from "./renderer";
 
 export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
@@ -62,11 +62,8 @@ interface PendingAnimation {
 
 interface ActiveAnimation extends PendingAnimation {
   destination: HTMLCanvasElement;
-  readonly animateCursor: boolean;
-  readonly cursorFinal: GridCursor | null;
   position: number;
   velocity: number;
-  cursorOffset: number;
   lastTimestamp: number;
   frameCount: number;
 }
@@ -475,15 +472,21 @@ export class CanvasScrollAnimator {
   private reducedMotion = false;
   private hasRenderedFrame = false;
   private refreshDestinationOnCommit = false;
+  private viewportOffsetRows = 0;
+  private metrics: RendererMetrics | null = null;
 
   public get hasPendingAnimation(): boolean {
     return this.pending !== null;
   }
 
+  public get cursorViewportOffsetRows(): number {
+    return this.viewportOffsetRows;
+  }
+
   public constructor(
     private readonly baseCanvas: HTMLCanvasElement,
     private readonly overlayCanvas: HTMLCanvasElement,
-    private readonly cursorCanvas: HTMLCanvasElement | null = null,
+    private readonly onViewportOffsetChange: (rows: number, metrics: RendererMetrics) => void = () => undefined,
     driver: AnimationDriver = DEFAULT_DRIVER,
   ) {
     const context = overlayCanvas.getContext("2d");
@@ -500,7 +503,6 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollFrameCount = "0";
-    this.overlayCanvas.dataset.scrollCursorOffset = "0";
     this.overlayCanvas.dataset.reducedMotion = "false";
   }
 
@@ -544,6 +546,7 @@ export class CanvasScrollAnimator {
 
   /** Captures the current visual before the authoritative grid is mutated. */
   public prepare(scroll: GridScrollRegion, metrics: RendererMetrics): boolean {
+    this.metrics = metrics;
     if (this.reducedMotion || !this.hasRenderedFrame || !validForMetrics(scroll, metrics)) {
       this.cancel();
       return false;
@@ -598,7 +601,8 @@ export class CanvasScrollAnimator {
   }
 
   /** Starts a prepared transition after the final grid has been painted. */
-  public commit(metrics: RendererMetrics, cursor: GridCursor | null = null): void {
+  public commit(metrics: RendererMetrics): void {
+    this.metrics = metrics;
     const pending = this.pending;
     this.pending = null;
     const canAnimate =
@@ -611,9 +615,7 @@ export class CanvasScrollAnimator {
     this.hasRenderedFrame = true;
 
     if (pending === null) {
-      if (this.active !== null && !this.sameCursor(this.active.cursorFinal, this.primaryCursor(cursor))) {
-        this.stopActive(true);
-      } else if (this.active !== null && this.refreshDestinationOnCommit) {
+      if (this.active !== null && this.refreshDestinationOnCommit) {
         this.active.destination = this.captureBase();
         this.refreshDestinationOnCommit = false;
         this.drawActive(metrics);
@@ -626,21 +628,16 @@ export class CanvasScrollAnimator {
     }
 
     const animationCount = Number(this.overlayCanvas.dataset.scrollAnimationCount ?? "0") + 1;
-    const cursorFinal = this.primaryCursor(cursor);
-    const animateCursor =
-      cursorFinal !== null && cursorFinal.row >= pending.scroll.top && cursorFinal.row < pending.scroll.bottom;
     this.refreshDestinationOnCommit = false;
     this.active = {
       ...pending,
       destination: this.captureBase(),
-      animateCursor,
-      cursorFinal,
       position: 0,
       velocity: pending.velocity,
-      cursorOffset: animateCursor ? -pending.target : 0,
       lastTimestamp: this.driver.now(),
       frameCount: 0,
     };
+    this.viewportOffsetRows = -pending.target;
     this.overlayCanvas.hidden = false;
     this.overlayCanvas.dataset.scrollAnimationCount = String(animationCount);
     this.overlayCanvas.dataset.scrollFrameCount = "0";
@@ -696,19 +693,22 @@ export class CanvasScrollAnimator {
     active.position = next.position;
     active.velocity = next.velocity;
     active.frameCount += 1;
-    this.drawActive(metrics);
+    this.drawActive(metrics, true);
 
     if (
       Math.abs(active.position - active.target) <= SETTLE_POSITION_EPSILON &&
       Math.abs(active.velocity) <= SETTLE_VELOCITY_EPSILON
     ) {
+      active.position = active.target;
+      active.velocity = 0;
+      this.drawActive(metrics, true);
       this.stopActive(true);
       return;
     }
     this.frameHandle = this.driver.requestFrame((nextTimestamp) => this.step(nextTimestamp, metrics));
   }
 
-  private drawActive(metrics: RendererMetrics): void {
+  private drawActive(metrics: RendererMetrics, notifyViewport = false): void {
     const active = this.active;
     if (active === null) {
       return;
@@ -745,19 +745,14 @@ export class CanvasScrollAnimator {
       incomingGeometry.clipHeight,
     );
     context.restore();
-    if (active.animateCursor && active.cursorFinal !== null) {
-      const cursorVisualRow = active.cursorFinal.row + active.position - active.target;
-      const clampedCursorRow = Math.max(active.scroll.top, Math.min(active.scroll.bottom - 1, cursorVisualRow));
-      active.cursorOffset = clampedCursorRow - active.cursorFinal.row;
-    } else {
-      active.cursorOffset = 0;
+    this.viewportOffsetRows = active.position - active.target;
+    if (notifyViewport) {
+      this.onViewportOffsetChange(this.viewportOffsetRows, metrics);
     }
-    this.setCursorOffset(active.cursorOffset, metrics);
     this.overlayCanvas.dataset.scrollOffset = active.position.toFixed(4);
     this.overlayCanvas.dataset.scrollTranslationY = String(geometry.translationY);
     this.overlayCanvas.dataset.scrollIncomingTranslationY = String(incomingGeometry.translationY);
     this.overlayCanvas.dataset.scrollFrameCount = String(active.frameCount);
-    this.overlayCanvas.dataset.scrollCursorOffset = active.cursorOffset.toFixed(4);
   }
 
   private stopActive(resetVelocity: boolean): void {
@@ -782,35 +777,12 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     if (resetVelocity) {
       this.pending = null;
-      this.setCursorOffset(0);
+      if (this.viewportOffsetRows !== 0) {
+        this.viewportOffsetRows = 0;
+        if (this.metrics !== null) {
+          this.onViewportOffsetChange(0, this.metrics);
+        }
+      }
     }
-  }
-
-  private primaryCursor(cursor: GridCursor | null): GridCursor | null {
-    return cursor?.grid === PRIMARY_GRID_ID ? cursor : null;
-  }
-
-  private sameCursor(left: GridCursor | null, right: GridCursor | null): boolean {
-    return (
-      left === right ||
-      (left !== null &&
-        right !== null &&
-        left.grid === right.grid &&
-        left.row === right.row &&
-        left.column === right.column)
-    );
-  }
-
-  private setCursorOffset(rows: number, metrics?: RendererMetrics): void {
-    if (this.cursorCanvas === null) {
-      return;
-    }
-    if (rows === 0 || metrics === undefined) {
-      this.cursorCanvas.style.transform = "";
-      this.overlayCanvas.dataset.scrollCursorOffset = "0";
-      return;
-    }
-    const y = Math.round(rows * metrics.lineHeight * metrics.pixelRatio) / metrics.pixelRatio;
-    this.cursorCanvas.style.transform = `translateY(${String(y)}px)`;
   }
 }

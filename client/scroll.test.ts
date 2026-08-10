@@ -359,24 +359,21 @@ describe("canvas scroll animation", () => {
     base.width = 150;
     base.height = 200;
     const overlay = new FakeCanvas();
-    const cursor = new FakeCanvas();
     const driver = new FakeAnimationDriver();
     const animator = new CanvasScrollAnimator(
       base as unknown as HTMLCanvasElement,
       overlay as unknown as HTMLCanvasElement,
-      cursor as unknown as HTMLCanvasElement,
+      () => undefined,
       driver,
     );
     animator.resize();
     animator.commit(METRICS);
 
     expect(animator.prepare(SCROLL, METRICS)).toBe(true);
-    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS);
     expect(overlay.hidden).toBe(false);
     expect(overlay.dataset.scrollState).toBe("animating");
     expect(overlay.dataset.scrollAnimationCount).toBe("1");
-    expect(overlay.dataset.scrollCursorOffset).toBe("1.0000");
-    expect(cursor.style.transform).toBe("translateY(20px)");
     expect(overlay.operations).toContainEqual({ kind: "rect", x: 30, y: 40, width: 90, height: 120 });
     expect(overlay.operations.filter((operation) => operation.kind === "draw")).toEqual([
       {
@@ -409,9 +406,8 @@ describe("canvas scroll animation", () => {
     expect(firstOffset).toBeGreaterThan(-1);
 
     expect(animator.prepare(SCROLL, METRICS)).toBe(true);
-    animator.commit(METRICS, { grid: 1, row: 1, column: 0 });
+    animator.commit(METRICS);
     expect(overlay.dataset.scrollAnimationCount).toBe("2");
-    expect(Number(overlay.dataset.scrollCursorOffset)).toBeGreaterThan(1);
     driver.runNext(200);
     expect(Number(overlay.dataset.scrollOffset)).toBeLessThan(firstOffset);
 
@@ -431,41 +427,39 @@ describe("canvas scroll animation", () => {
     expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBeCloseTo(40, 0);
     expect(overlay.hidden).toBe(true);
     expect(overlay.dataset.scrollState).toBe("idle");
-    expect(cursor.style.transform).toBe("");
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
   });
 
-  it("keeps redraw target updates moving while cancelling incompatible cursor moves", () => {
+  it("keeps redraw target updates moving across cursor-independent redraws", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
     const overlay = new FakeCanvas();
-    const cursor = new FakeCanvas();
     const driver = new FakeAnimationDriver();
     const animator = new CanvasScrollAnimator(
       base as unknown as HTMLCanvasElement,
       overlay as unknown as HTMLCanvasElement,
-      cursor as unknown as HTMLCanvasElement,
+      () => undefined,
       driver,
     );
     animator.resize();
-    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS);
     expect(animator.prepare(SCROLL, METRICS)).toBe(true);
-    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS);
 
     animator.invalidate([{ grid: 1, top: 4, bottom: 5, left: 0, right: 10 }]);
-    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS);
     expect(overlay.dataset.scrollState).toBe("animating");
     const destinationBeforeRefresh = overlay.drawSources.at(-1);
 
     animator.invalidate([{ grid: 1, top: 2, bottom: 3, left: 0, right: 10 }]);
-    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS);
     expect(overlay.drawSources.at(-1)).not.toBe(destinationBeforeRefresh);
     driver.runNext(100);
     expect(overlay.dataset.scrollState).toBe("animating");
 
-    animator.commit(METRICS, { grid: 1, row: 2, column: 1 });
-    expect(overlay.dataset.scrollState).toBe("idle");
+    animator.commit(METRICS);
+    expect(overlay.dataset.scrollState).toBe("animating");
   });
 
   it("snaps immediately for reduced motion", () => {
@@ -476,7 +470,7 @@ describe("canvas scroll animation", () => {
     const animator = new CanvasScrollAnimator(
       base as unknown as HTMLCanvasElement,
       overlay as unknown as HTMLCanvasElement,
-      null,
+      () => undefined,
       new FakeAnimationDriver(),
     );
     animator.resize();

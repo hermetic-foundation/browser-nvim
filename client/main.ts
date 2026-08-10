@@ -1,6 +1,7 @@
 import "./style.css";
 
 import { connectNvim, type NvimConnection } from "./connection";
+import { CanvasCursorAnimator } from "./cursor";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import {
   CompositionInput,
@@ -38,7 +39,10 @@ const gridState = new NvimGridState();
 const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
 const scrollTracker = new RedrawScrollTracker();
-const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, cursorCanvas);
+const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
+const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, (rows, metrics) =>
+  cursorAnimator.shiftViewport(rows, metrics),
+);
 const composition = new CompositionInput();
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -105,7 +109,8 @@ function render(): void {
   renderFrame = null;
   const snapshot = renderer.render(gridState);
   lastRenderedRevision = snapshot.revision;
-  scrollAnimator.commit(renderer.metrics, snapshot.cursor);
+  scrollAnimator.commit(renderer.metrics);
+  cursorAnimator.commit(renderer.metrics, snapshot.cursor, scrollAnimator.cursorViewportOffsetRows);
   publishSnapshot(snapshot);
 }
 
@@ -127,6 +132,7 @@ function updateViewport(): GridDimensions {
   const bounds = frame.getBoundingClientRect();
   const dimensions = renderer.updateViewport(bounds.width, bounds.height);
   scrollAnimator.resize();
+  cursorAnimator.resize();
   sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
   scheduleRender();
 
@@ -317,6 +323,7 @@ input.addEventListener("focus", () => {
 });
 input.addEventListener("blur", () => {
   renderer.setFocused(false);
+  cursorAnimator.cancel();
   scheduleRender();
   sendWhenReady((active) => active.focus(false));
 });
@@ -325,10 +332,15 @@ const resizeObserver = new ResizeObserver(scheduleResize);
 resizeObserver.observe(frame);
 
 scrollAnimator.setReducedMotion(reducedMotion.matches);
-reducedMotion.addEventListener("change", (event) => scrollAnimator.setReducedMotion(event.matches));
+cursorAnimator.setReducedMotion(reducedMotion.matches);
+reducedMotion.addEventListener("change", (event) => {
+  scrollAnimator.setReducedMotion(event.matches);
+  cursorAnimator.setReducedMotion(event.matches);
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     scrollAnimator.cancel();
+    cursorAnimator.cancel();
   }
 });
 
@@ -384,6 +396,7 @@ async function start(): Promise<void> {
       redrawBatcher.reset();
       scrollTracker.reset();
       scrollAnimator.cancel();
+      cursorAnimator.cancel();
       setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
       overlay.dataset.state = "error";
       overlay.hidden = false;
@@ -397,6 +410,7 @@ void start().catch((error: unknown) => showFailure(error instanceof Error ? erro
 window.addEventListener("beforeunload", () => {
   resizeObserver.disconnect();
   scrollAnimator.destroy();
+  cursorAnimator.destroy();
   connection?.close();
 });
 window.addEventListener("resize", scheduleResize);

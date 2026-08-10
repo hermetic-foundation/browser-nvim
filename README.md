@@ -22,7 +22,8 @@ applied in protocol order and painted only after Neovim's `flush` event.
 - `ext_linegrid` rendering with 24-bit colors, highlight styles, cursor modes,
   scrolling, wide characters, and high-DPI canvas backing
 - Neovide-inspired smooth vertical scrolling with a critically damped spring,
-  interruption-safe retargeting, and automatic reduced-motion support
+  independent two-axis cursor motion, interruption-safe retargeting, and
+  automatic reduced-motion support
 - keyboard notation, Unicode, IME composition, browser paste, mouse, focus,
   and responsive grid resizing through the dedicated Neovim UI API
 - a streaming MessagePack-RPC client for fragmented and concatenated frames
@@ -42,6 +43,9 @@ semantic `win_viewport.scroll_delta` updates with a 300 ms spring response while
 keeping the logical screen, cursor, and accessibility mirror on the newest
 authoritative redraw. It snaps directly to that redraw for reduced motion,
 resizes, unsupported horizontal copies, and structurally incompatible updates.
+Cursor cells use a separate 150 ms spring that composes with the viewport's
+moving coordinate frame, so ordinary movement and wheel-driven cursor changes
+remain continuous without delaying Neovim's authoritative state.
 
 Sessions start with `scrolloff=5`, so cursor-follow scrolling begins five lines
 before the top or bottom edge instead of waiting for the cursor to reach it.
