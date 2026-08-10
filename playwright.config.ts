@@ -21,8 +21,10 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: "node dist/server/index.js",
+    command: "node dist/server/index.cjs",
     env: {
+      BROWSER_NVIM_ARGS_JSON: JSON.stringify(["--clean", "-n", "-i", "NONE"]),
+      BROWSER_NVIM_ENABLE_TEST_API: "1",
       BROWSER_NVIM_HOST: "127.0.0.1",
       BROWSER_NVIM_PORT: String(port),
     },

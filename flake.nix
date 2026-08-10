@@ -38,9 +38,9 @@
           runHook preInstall
           mkdir -p "$out/bin" "$out/share/browser-nvim/client" "$out/share/browser-nvim/server"
           cp -r dist/client/. "$out/share/browser-nvim/client/"
-          cp dist/server/index.js "$out/share/browser-nvim/server/index.js"
+          cp dist/server/index.cjs "$out/share/browser-nvim/server/index.cjs"
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim" \
-            --add-flags "$out/share/browser-nvim/server/index.js" \
+            --add-flags "$out/share/browser-nvim/server/index.cjs" \
             --set BROWSER_NVIM_STATIC_DIR "$out/share/browser-nvim/client" \
             --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim]}
           runHook postInstall
