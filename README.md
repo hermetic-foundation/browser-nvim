@@ -21,6 +21,8 @@ applied in protocol order and painted only after Neovim's `flush` event.
 
 - `ext_linegrid` rendering with 24-bit colors, highlight styles, cursor modes,
   scrolling, wide characters, and high-DPI canvas backing
+- Neovide-inspired smooth vertical scrolling with a critically damped spring,
+  interruption-safe retargeting, and automatic reduced-motion support
 - keyboard notation, Unicode, IME composition, browser paste, mouse, focus,
   and responsive grid resizing through the dedicated Neovim UI API
 - a streaming MessagePack-RPC client for fragmented and concatenated frames
@@ -34,6 +36,17 @@ into that grid. Externalized popup-menu or message widgets and browser
 clipboard-provider synchronization are not implemented yet. Browser paste uses
 Ctrl-V/Cmd-V; Ctrl-Q remains available as Vim's conventional visual-block
 equivalent when a literal Ctrl-V command is needed.
+
+Smooth scrolling animates Neovim's flushed vertical `grid_scroll` regions with
+a 300 ms spring response while keeping the logical screen, cursor, and
+accessibility mirror on the newest authoritative redraw. It snaps directly to
+that redraw for reduced motion, resizes, unsupported horizontal copies, and
+structurally incompatible updates.
+
+This is a visual transition for the single composed `ext_linegrid`: Neovim may
+also use `grid_scroll` for non-viewport cell copies. Exact window-semantic
+parity with Neovide would require a future `ext_multigrid` renderer consuming
+`win_viewport` events.
 
 ## Run
 
