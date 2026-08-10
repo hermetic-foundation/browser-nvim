@@ -157,7 +157,7 @@ async function runNvimCommand(page: Page, command: string, marker: string): Prom
   await page.clock.runFor(20);
 }
 
-async function configureFullRepaintScrolling(page: Page): Promise<void> {
+async function configureSyntheticFullRepaintScrolling(page: Page): Promise<void> {
   await runNvimCommand(
     page,
     "set scrolloff=8 relativenumber cursorline showtabline=2 laststatus=3 mouse=a mousescroll=ver:3,hor:6 winbar=%f",
@@ -221,36 +221,210 @@ async function scrollLayerPixels(page: Page): Promise<{
   });
 }
 
-async function magentaBand(page: Page, testId: "nvim-grid" | "nvim-scroll-layer"): Promise<{
+async function cursorMotionSnapshot(page: Page): Promise<{
+  readonly frameCount: number;
+  readonly offsetRow: number;
+  readonly transform: string;
+}> {
+  return page.getByTestId("nvim-cursor-layer").evaluate((canvas: HTMLCanvasElement) => ({
+    frameCount: Number(canvas.dataset.cursorFrameCount ?? "0"),
+    offsetRow: Number(canvas.dataset.cursorOffsetRow ?? "0"),
+    transform: canvas.style.transform,
+  }));
+}
+
+interface ColorBand {
   readonly count: number;
+  readonly maxX: number | null;
   readonly minY: number | null;
   readonly maxY: number | null;
+  readonly minX: number | null;
   readonly pixelRatio: number;
-}> {
-  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement) => {
+}
+
+interface ProbeColor {
+  readonly blue: number;
+  readonly green: number;
+  readonly red: number;
+}
+
+async function colorBand(
+  page: Page,
+  testId: "nvim-cursor-decoration-layer" | "nvim-grid" | "nvim-scroll-layer",
+  color: ProbeColor,
+): Promise<ColorBand> {
+  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement, expected) => {
     const context = canvas.getContext("2d");
     if (context === null) {
       throw new Error("Canvas 2D rendering is unavailable");
     }
     const bounds = canvas.getBoundingClientRect();
     const pixelRatio = canvas.width / bounds.width;
-    const scanWidth = Math.min(canvas.width, Math.ceil(100 * pixelRatio));
+    const scanWidth = canvas.width;
     const pixels = context.getImageData(0, 0, scanWidth, canvas.height).data;
     let count = 0;
+    let minX: number | null = null;
+    let maxX: number | null = null;
     let minY: number | null = null;
     let maxY: number | null = null;
     for (let y = 0; y < canvas.height; y += 1) {
       for (let x = 0; x < scanWidth; x += 1) {
         const index = (y * scanWidth + x) * 4;
-        if ((pixels[index] ?? 0) > 240 && (pixels[index + 1] ?? 0) < 20 && (pixels[index + 2] ?? 0) > 240) {
+        if (
+          Math.abs((pixels[index] ?? 0) - expected.red) < 16 &&
+          Math.abs((pixels[index + 1] ?? 0) - expected.green) < 16 &&
+          Math.abs((pixels[index + 2] ?? 0) - expected.blue) < 16
+        ) {
           count += 1;
+          minX = minX === null ? x : Math.min(minX, x);
+          maxX = maxX === null ? x : Math.max(maxX, x);
           minY ??= y;
           maxY = y;
         }
       }
     }
-    return { count, minY, maxY, pixelRatio };
-  });
+    return { count, maxX, maxY, minX, minY, pixelRatio };
+  }, color);
+}
+
+async function magentaBand(page: Page, testId: "nvim-grid" | "nvim-scroll-layer"): Promise<ColorBand> {
+  return colorBand(page, testId, { blue: 255, green: 0, red: 255 });
+}
+
+async function compositeColorBand(page: Page, color: ProbeColor): Promise<ColorBand> {
+  return page.locator("#editor-frame").evaluate((frame: HTMLElement, expected) => {
+    const canvases = [...frame.querySelectorAll("canvas")].filter(
+      (canvas) => getComputedStyle(canvas).display !== "none",
+    );
+    const base = canvases.find((canvas) => canvas.getAttribute("data-testid") === "nvim-grid");
+    if (base === undefined) {
+      throw new Error("The editor has no base canvas");
+    }
+    const composite = document.createElement("canvas");
+    composite.width = base.width;
+    composite.height = base.height;
+    const context = composite.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const bounds = base.getBoundingClientRect();
+    const pixelRatio = base.width / bounds.width;
+    const ordered = canvases
+      .map((canvas, index) => ({
+        canvas,
+        index,
+        zIndex: Number.parseInt(getComputedStyle(canvas).zIndex, 10) || 0,
+      }))
+      .sort((left, right) => left.zIndex - right.zIndex || left.index - right.index);
+    for (const { canvas } of ordered) {
+      const style = getComputedStyle(canvas);
+      const transform = style.transform;
+      const matrix = transform === "none" ? new DOMMatrix() : new DOMMatrix(transform);
+      context.save();
+      context.globalAlpha = Number.parseFloat(style.opacity);
+      context.drawImage(canvas, matrix.m41 * pixelRatio, matrix.m42 * pixelRatio);
+      context.restore();
+    }
+
+    const pixels = context.getImageData(0, 0, composite.width, composite.height).data;
+    let count = 0;
+    let minX: number | null = null;
+    let maxX: number | null = null;
+    let minY: number | null = null;
+    let maxY: number | null = null;
+    for (let y = 0; y < composite.height; y += 1) {
+      for (let x = 0; x < composite.width; x += 1) {
+        const index = (y * composite.width + x) * 4;
+        if (
+          Math.abs((pixels[index] ?? 0) - expected.red) < 16 &&
+          Math.abs((pixels[index + 1] ?? 0) - expected.green) < 16 &&
+          Math.abs((pixels[index + 2] ?? 0) - expected.blue) < 16
+        ) {
+          count += 1;
+          minX = minX === null ? x : Math.min(minX, x);
+          maxX = maxX === null ? x : Math.max(maxX, x);
+          minY = minY === null ? y : Math.min(minY, y);
+          maxY = maxY === null ? y : Math.max(maxY, y);
+        }
+      }
+    }
+    return { count, maxX, maxY, minX, minY, pixelRatio };
+  }, color);
+}
+
+interface CompositeSnapshot {
+  readonly hash: number;
+  readonly nonTransparentPixels: number;
+  readonly samples: readonly (readonly [number, number, number, number])[];
+}
+
+async function compositeSnapshot(
+  page: Page,
+  samplePoints: readonly { readonly x: number; readonly y: number }[] = [],
+): Promise<CompositeSnapshot> {
+  return page.locator("#editor-frame").evaluate((frame: HTMLElement, points) => {
+    const canvases = [...frame.querySelectorAll("canvas")].filter(
+      (canvas) => getComputedStyle(canvas).display !== "none",
+    );
+    const base = canvases.find((canvas) => canvas.getAttribute("data-testid") === "nvim-grid");
+    if (base === undefined) {
+      throw new Error("The editor has no base canvas");
+    }
+    const composite = document.createElement("canvas");
+    composite.width = base.width;
+    composite.height = base.height;
+    const context = composite.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const bounds = base.getBoundingClientRect();
+    const pixelRatio = base.width / bounds.width;
+    const ordered = canvases
+      .map((canvas, index) => ({
+        canvas,
+        index,
+        zIndex: Number.parseInt(getComputedStyle(canvas).zIndex, 10) || 0,
+      }))
+      .sort((left, right) => left.zIndex - right.zIndex || left.index - right.index);
+    for (const { canvas } of ordered) {
+      const style = getComputedStyle(canvas);
+      const matrix = style.transform === "none" ? new DOMMatrix() : new DOMMatrix(style.transform);
+      context.save();
+      context.globalAlpha = Number.parseFloat(style.opacity);
+      context.drawImage(canvas, matrix.m41 * pixelRatio, matrix.m42 * pixelRatio);
+      context.restore();
+    }
+
+    const pixels = context.getImageData(0, 0, composite.width, composite.height).data;
+    let hash = 2_166_136_261;
+    let nonTransparentPixels = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      const alpha = pixels[index + 3] ?? 0;
+      if (alpha !== 0) {
+        nonTransparentPixels += 1;
+      }
+      hash ^= pixels[index] ?? 0;
+      hash = Math.imul(hash, 16_777_619);
+      hash ^= pixels[index + 1] ?? 0;
+      hash = Math.imul(hash, 16_777_619);
+      hash ^= pixels[index + 2] ?? 0;
+      hash = Math.imul(hash, 16_777_619);
+      hash ^= alpha;
+      hash = Math.imul(hash, 16_777_619);
+    }
+    const samples = points.map(({ x, y }) => {
+      const clampedX = Math.max(0, Math.min(composite.width - 1, Math.round(x)));
+      const clampedY = Math.max(0, Math.min(composite.height - 1, Math.round(y)));
+      const index = (clampedY * composite.width + clampedX) * 4;
+      return [
+        pixels[index] ?? 0,
+        pixels[index + 1] ?? 0,
+        pixels[index + 2] ?? 0,
+        pixels[index + 3] ?? 0,
+      ] as const;
+    });
+    return { hash: hash >>> 0, nonTransparentPixels, samples };
+  }, samplePoints);
 }
 
 test("renders and controls Neovim through the browser UI", async ({ context, page, request }) => {
@@ -497,30 +671,48 @@ test("starts cursor-follow scrolling before the cursor reaches the window edge",
   await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toMatch(/^line 002/);
 });
 
-test("animates ordinary configured cursor movement without moving the viewport", async ({ page }) => {
+test("animates ordinary cursor movement in the synthetic full-repaint fixture", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
+  await runNvimCommand(
+    page,
+    "highlight Normal guifg=#ffffff guibg=#000000 | highlight LineNr guifg=#ffffff guibg=#000000 | highlight CursorLine guifg=#ffffff guibg=#ff0000 | highlight CursorLineNr guifg=#ffffff guibg=#00ffff",
+    "guibg=#00ffff",
+  );
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
 
   const scrollLayer = page.getByTestId("nvim-scroll-layer");
   const cursorLayer = page.getByTestId("nvim-cursor-layer");
+  const cursorDecorationLayer = page.getByTestId("nvim-cursor-decoration-layer");
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
   await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
+  await expect(cursorDecorationLayer).toHaveAttribute("data-cursor-decoration-state", "idle");
+  const initialCursorLine = await colorBand(page, "nvim-grid", { blue: 0, green: 0, red: 255 });
+  const initialCursorLineNumber = await colorBand(page, "nvim-grid", { blue: 255, green: 255, red: 0 });
+  expect(initialCursorLine.count).toBeGreaterThan(100);
+  expect(initialCursorLine.minY).not.toBeNull();
+  expect(initialCursorLine.maxY).not.toBeNull();
+  expect(initialCursorLine.maxX).not.toBeNull();
+  expect(initialCursorLineNumber.count).toBeGreaterThan(10);
+  expect(initialCursorLineNumber.minY).toBe(initialCursorLine.minY);
   const topLine = await firstVisibleBufferLine(page);
   const scrollCount = await scrollLayer.getAttribute("data-scroll-animation-count");
   const cursorCount = Number((await cursorLayer.getAttribute("data-cursor-animation-count")) ?? "0");
+  const decorationCount = Number(
+    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-animation-count")) ?? "0",
+  );
   const now = await page.evaluate(() => Date.now());
   await page.clock.pauseAt(now + 1_000);
 
   await clearRedrawTrace(page);
   await page.keyboard.press("ArrowDown");
   await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   const downTrace = await readRedrawTrace(page);
   expect(downTrace.semanticDeltas).toEqual([]);
   expect(downTrace.gridScrollObserved).toBe(false);
@@ -528,39 +720,124 @@ test("animates ordinary configured cursor movement without moving the viewport",
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", scrollCount ?? "0");
   await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "animating");
   await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount + 1));
-  const initialDownOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
-  expect(initialDownOffset).toBeGreaterThanOrEqual(-1);
-  expect(initialDownOffset).toBeLessThanOrEqual(0);
+  await expect(cursorDecorationLayer).toHaveAttribute("data-cursor-decoration-state", "animating");
+  await expect(cursorDecorationLayer).toHaveAttribute(
+    "data-cursor-decoration-animation-count",
+    String(decorationCount + 1),
+  );
+  const initialDownFrame = await cursorMotionSnapshot(page);
+  expect(initialDownFrame.offsetRow).toBeGreaterThanOrEqual(-1);
+  expect(initialDownFrame.offsetRow).toBeLessThan(0);
+  expect(initialDownFrame.transform).toContain("translate");
+  const initialDecorationFrameCount = Number(
+    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-frame-count")) ?? "0",
+  );
+  const initialDecorationOpacity = Number(
+    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-opacity")) ?? "0",
+  );
+  expect(initialDecorationFrameCount).toBeGreaterThan(0);
+  expect(initialDecorationOpacity).toBeGreaterThan(0);
+  expect(initialDecorationOpacity).toBeLessThan(1);
+
+  const departingCursorLine = await colorBand(page, "nvim-cursor-decoration-layer", {
+    blue: 0,
+    green: 0,
+    red: 255,
+  });
+  const departingCursorLineNumber = await colorBand(page, "nvim-cursor-decoration-layer", {
+    blue: 255,
+    green: 255,
+    red: 0,
+  });
+  const destinationCursorLine = await colorBand(page, "nvim-grid", { blue: 0, green: 0, red: 255 });
+  const destinationCursorLineNumber = await colorBand(page, "nvim-grid", { blue: 255, green: 255, red: 0 });
+  expect(departingCursorLine.count).toBeGreaterThan(100);
+  expect(departingCursorLine.minY).toBe(initialCursorLine.minY);
+  expect(departingCursorLine.maxY).toBe(initialCursorLine.maxY);
+  expect(departingCursorLineNumber.count).toBeGreaterThan(10);
+  expect(departingCursorLineNumber.minY).toBe(initialCursorLineNumber.minY);
+  expect(destinationCursorLine.count).toBeGreaterThan(100);
+  expect(destinationCursorLine.minY).toBeGreaterThan(departingCursorLine.maxY ?? 0);
+  expect(destinationCursorLineNumber.count).toBeGreaterThan(10);
+  expect(destinationCursorLineNumber.minY).toBe(destinationCursorLine.minY);
+
+  const cursorLineSampleX = (initialCursorLine.maxX ?? 2) - 2;
+  const departingCursorLineSampleY =
+    ((departingCursorLine.minY ?? 0) + (departingCursorLine.maxY ?? 0)) / 2;
+  const destinationCursorLineSampleY =
+    ((destinationCursorLine.minY ?? 0) + (destinationCursorLine.maxY ?? 0)) / 2;
+  const initialComposite = await compositeSnapshot(page, [
+    { x: cursorLineSampleX, y: departingCursorLineSampleY },
+    { x: cursorLineSampleX, y: destinationCursorLineSampleY },
+  ]);
+  expect(initialComposite.nonTransparentPixels).toBeGreaterThan(0);
 
   await page.clock.runFor(60);
-  const movingDownOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
-  expect(movingDownOffset).toBeGreaterThan(-1);
-  expect(movingDownOffset).toBeLessThan(0);
-  await expect(cursorLayer).toHaveAttribute("style", /translate/);
+  const movingDownFrame = await cursorMotionSnapshot(page);
+  expect(movingDownFrame.frameCount).toBeGreaterThan(initialDownFrame.frameCount);
+  expect(movingDownFrame.offsetRow).toBeGreaterThan(initialDownFrame.offsetRow);
+  expect(movingDownFrame.offsetRow).toBeLessThan(0);
+  expect(movingDownFrame.transform).toContain("translate");
+  expect(movingDownFrame.transform).not.toBe(initialDownFrame.transform);
+  const movingDecorationFrameCount = Number(
+    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-frame-count")) ?? "0",
+  );
+  const movingDecorationOpacity = Number(
+    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-opacity")) ?? "0",
+  );
+  expect(movingDecorationFrameCount).toBeGreaterThan(initialDecorationFrameCount);
+  expect(movingDecorationOpacity).toBeGreaterThan(0);
+  expect(movingDecorationOpacity).toBeLessThan(initialDecorationOpacity);
+  const movingComposite = await compositeSnapshot(page, [
+    { x: cursorLineSampleX, y: departingCursorLineSampleY },
+    { x: cursorLineSampleX, y: destinationCursorLineSampleY },
+  ]);
+  expect(movingComposite.hash).not.toBe(initialComposite.hash);
+  expect(movingComposite.samples[0]?.[0] ?? 0).toBeLessThan(initialComposite.samples[0]?.[0] ?? 0);
+  expect(movingComposite.samples[1]?.[0] ?? 0).toBeGreaterThan(initialComposite.samples[1]?.[0] ?? 0);
 
   await clearRedrawTrace(page);
   await page.keyboard.press("ArrowUp");
   await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount + 2));
-  const reversingOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
-  expect(reversingOffset).toBeGreaterThan(0);
-  expect(reversingOffset).toBeLessThan(1);
+  await expect(cursorDecorationLayer).toHaveAttribute("data-cursor-decoration-state", "animating");
+  await expect(cursorDecorationLayer).toHaveAttribute(
+    "data-cursor-decoration-animation-count",
+    String(decorationCount + 2),
+  );
+  const initialReverseFrame = await cursorMotionSnapshot(page);
+  expect(initialReverseFrame.offsetRow).toBeGreaterThan(0);
+  expect(initialReverseFrame.offsetRow).toBeLessThan(1);
+  expect(initialReverseFrame.transform).toContain("translate");
   expect(await firstVisibleBufferLine(page)).toBe(topLine);
+
+  await page.clock.runFor(60);
+  const movingReverseFrame = await cursorMotionSnapshot(page);
+  expect(movingReverseFrame.frameCount).toBeGreaterThan(initialReverseFrame.frameCount);
+  expect(movingReverseFrame.offsetRow).toBeLessThan(initialReverseFrame.offsetRow);
+  expect(movingReverseFrame.offsetRow).toBeGreaterThan(0);
+  expect(movingReverseFrame.transform).not.toBe(initialReverseFrame.transform);
 
   await page.clock.runFor(1_000);
   await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
   await expect(cursorLayer).toHaveAttribute("data-cursor-offset-row", "0.0000");
   await expect(cursorLayer).not.toHaveAttribute("style", /translate/);
+  await expect(cursorDecorationLayer).toHaveAttribute("data-cursor-decoration-state", "idle");
+  await expect(cursorDecorationLayer).toBeHidden();
+  expect(Number((await cursorLayer.getAttribute("data-last-cursor-frame-count")) ?? "0")).toBeGreaterThan(2);
+  expect(
+    Number((await cursorDecorationLayer.getAttribute("data-last-cursor-decoration-frame-count")) ?? "0"),
+  ).toBeGreaterThan(2);
 });
 
-test("animates configured full-repaint cursor scrolling from semantic viewport deltas", async ({ page }) => {
+test("animates synthetic full-repaint cursor scrolling from semantic viewport deltas", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
   await expect(page.getByTestId("nvim-scroll-layer")).toHaveAttribute("data-scroll-state", "idle");
@@ -580,14 +857,20 @@ test("animates configured full-repaint cursor scrolling from semantic viewport d
   await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "1");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 1));
   expect(await firstVisibleBufferLine(page)).toBe(topBeforeDown + 1);
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   const downwardFrame = await scrollLayerPixels(page);
   expect(downwardFrame.offset).toBeLessThan(0);
   expect(downwardFrame.offset).toBeGreaterThan(-1);
+  expect(downwardFrame.nonTransparentPixels).toBeGreaterThan(0);
 
   await page.clock.runFor(100);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
-  expect((await scrollLayerPixels(page)).frameCount).toBeGreaterThan(1);
+  const laterDownwardFrame = await scrollLayerPixels(page);
+  expect(laterDownwardFrame.frameCount).toBeGreaterThan(downwardFrame.frameCount);
+  expect(laterDownwardFrame.offset).toBeLessThan(downwardFrame.offset);
+  expect(laterDownwardFrame.offset).toBeGreaterThan(-1);
+  expect(laterDownwardFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(laterDownwardFrame.hash).not.toBe(downwardFrame.hash);
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
 
@@ -601,13 +884,22 @@ test("animates configured full-repaint cursor scrolling from semantic viewport d
   await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "-1");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 2));
   expect(await firstVisibleBufferLine(page)).toBe(topBeforeUp - 1);
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   const upwardFrame = await scrollLayerPixels(page);
   expect(upwardFrame.offset).toBeGreaterThan(0);
   expect(upwardFrame.offset).toBeLessThan(1);
+  expect(upwardFrame.nonTransparentPixels).toBeGreaterThan(0);
+
+  await page.clock.runFor(100);
+  const laterUpwardFrame = await scrollLayerPixels(page);
+  expect(laterUpwardFrame.frameCount).toBeGreaterThan(upwardFrame.frameCount);
+  expect(laterUpwardFrame.offset).toBeGreaterThan(upwardFrame.offset);
+  expect(laterUpwardFrame.offset).toBeLessThan(1);
+  expect(laterUpwardFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(laterUpwardFrame.hash).not.toBe(upwardFrame.hash);
 });
 
-test("keeps configured wheel scrolling animated when Neovim omits grid copies", async ({ page }) => {
+test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits grid copies", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
@@ -615,7 +907,7 @@ test("keeps configured wheel scrolling animated when Neovim omits grid copies", 
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await expect(page.locator("#size-label")).toHaveText(/\d+ × 24/);
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
   await expect.poll(async () => (await magentaBand(page, "nvim-grid")).count).toBeGreaterThan(100);
@@ -635,7 +927,7 @@ test("keeps configured wheel scrolling animated when Neovim omits grid copies", 
   expect(firstDownTrace.gridScrollObserved).toBe(false);
   expect(firstDownTrace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "3");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialScrollCount + 1));
@@ -643,20 +935,40 @@ test("keeps configured wheel scrolling animated when Neovim omits grid copies", 
   const initialCursorOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
   expect(initialCursorOffset).toBeGreaterThan(0);
   expect(initialCursorOffset).toBeLessThanOrEqual(3);
+  const initialDownFrame = await scrollLayerPixels(page);
+  expect(initialDownFrame.offset).toBeLessThan(0);
+  expect(initialDownFrame.offset).toBeGreaterThan(-3);
+  expect(initialDownFrame.nonTransparentPixels).toBeGreaterThan(0);
 
   await page.clock.runFor(80);
   const firstDownFrame = await scrollLayerPixels(page);
+  expect(firstDownFrame.frameCount).toBeGreaterThan(initialDownFrame.frameCount);
+  expect(firstDownFrame.offset).toBeLessThan(initialDownFrame.offset);
   expect(firstDownFrame.offset).toBeLessThan(0);
   expect(firstDownFrame.offset).toBeGreaterThan(-3);
+  expect(firstDownFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(firstDownFrame.hash).not.toBe(initialDownFrame.hash);
   expect((await magentaBand(page, "nvim-scroll-layer")).count).toBe(0);
 
   await clearRedrawTrace(page);
   await page.mouse.wheel(0, 100);
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
-  await page.clock.runFor(20);
+  await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialScrollCount + 2));
   expect(await firstVisibleBufferLine(page)).toBe(topBeforeDown + 6);
+  const interruptedDownFrame = await scrollLayerPixels(page);
+  expect(interruptedDownFrame.offset).toBeLessThan(0);
+  expect(interruptedDownFrame.offset).toBeGreaterThan(-6);
+  expect(interruptedDownFrame.nonTransparentPixels).toBeGreaterThan(0);
+
+  await page.clock.runFor(80);
+  const laterInterruptedDownFrame = await scrollLayerPixels(page);
+  expect(laterInterruptedDownFrame.frameCount).toBeGreaterThan(interruptedDownFrame.frameCount);
+  expect(laterInterruptedDownFrame.offset).toBeLessThan(interruptedDownFrame.offset);
+  expect(laterInterruptedDownFrame.offset).toBeGreaterThan(-6);
+  expect(laterInterruptedDownFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(laterInterruptedDownFrame.hash).not.toBe(interruptedDownFrame.hash);
 
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
@@ -672,6 +984,15 @@ test("keeps configured wheel scrolling animated when Neovim omits grid copies", 
   const upFrame = await scrollLayerPixels(page);
   expect(upFrame.offset).toBeGreaterThan(0);
   expect(upFrame.offset).toBeLessThan(3);
+  expect(upFrame.nonTransparentPixels).toBeGreaterThan(0);
+
+  await page.clock.runFor(80);
+  const laterUpFrame = await scrollLayerPixels(page);
+  expect(laterUpFrame.frameCount).toBeGreaterThan(upFrame.frameCount);
+  expect(laterUpFrame.offset).toBeGreaterThan(upFrame.offset);
+  expect(laterUpFrame.offset).toBeLessThan(3);
+  expect(laterUpFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(laterUpFrame.hash).not.toBe(upFrame.hash);
 });
 
 test("snaps stale window geometry and resumes after confirming the new layout", async ({ page }) => {
@@ -681,7 +1002,7 @@ test("snaps stale window geometry and resumes after confirming the new layout", 
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
 
@@ -736,7 +1057,7 @@ test("keeps the cursor fixed while scrolling an inactive split", async ({ page }
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
   await runNvimCommand(page, "set splitright | vsplit", "vsplit");
@@ -768,14 +1089,14 @@ test("keeps the cursor fixed while scrolling an inactive split", async ({ page }
   await expect(cursorLayer).toHaveAttribute("data-cursor-offset-row", "0.0000");
 });
 
-test("snaps composed-grid scrolling while a visible float overlaps the viewport", async ({ page }) => {
+test("animates synthetic semantic scrolling while excluding an overlapping float", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
   await pointAtGridCenter(page);
@@ -783,35 +1104,93 @@ test("snaps composed-grid scrolling while a visible float overlaps the viewport"
   const scrollLayer = page.getByTestId("nvim-scroll-layer");
   await runNvimCommand(
     page,
-    "lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{'overlay'}); _G.browser_scroll_e2e_float=vim.api.nvim_open_win(b,false,{relative='editor',row=3,col=10,width=20,height=3,border='single',style='minimal'})",
+    "highlight ScrollContentProbe guifg=#000000 guibg=#ffff00 | highlight FloatProbe guifg=#000000 guibg=#00ffff",
+    "FloatProbe",
+  );
+  await runNvimCommand(
+    page,
+    "lua local ns=vim.api.nvim_create_namespace('stationary-float-scroll-probe'); vim.api.nvim_buf_clear_namespace(0,ns,0,-1); local row=vim.api.nvim_win_get_cursor(0)[1]+1; vim.api.nvim_buf_set_extmark(0,ns,row,0,{line_hl_group='ScrollContentProbe'})",
+    "stationary-float-scroll-probe",
+  );
+  await runNvimCommand(
+    page,
+    "lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{'stationary float','must not move','or leave trails'}); local w=vim.api.nvim_open_win(b,false,{relative='editor',row=3,col=10,width=20,height=3,border='single',style='minimal'}); vim.wo[w].winhighlight='Normal:FloatProbe,FloatBorder:FloatProbe'; _G.browser_scroll_e2e_float=w",
     "browser_scroll_e2e_float",
   );
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
-  const blockedAnimationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const initialAnimationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const topBeforeScroll = await firstVisibleBufferLine(page);
+  const contentBeforeScroll = await colorBand(page, "nvim-grid", { blue: 0, green: 255, red: 255 });
+  const floatBeforeScroll = await compositeColorBand(page, { blue: 255, green: 255, red: 0 });
+  expect(contentBeforeScroll.count).toBeGreaterThan(100);
+  expect(contentBeforeScroll.minY).not.toBeNull();
+  expect(floatBeforeScroll.count).toBeGreaterThan(100);
+  expect(floatBeforeScroll.minX).not.toBeNull();
+  expect(floatBeforeScroll.maxX).not.toBeNull();
+  expect(floatBeforeScroll.minY).not.toBeNull();
+  expect(floatBeforeScroll.maxY).not.toBeNull();
   const now = await page.evaluate(() => Date.now());
   await page.clock.pauseAt(now + 1_000);
 
   await clearRedrawTrace(page);
   await page.mouse.wheel(0, 100);
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
-  const blockedTrace = await readRedrawTrace(page);
-  expect(blockedTrace.gridScrollObserved).toBe(false);
-  expect(blockedTrace.semanticGeometryBlocked).toBe(true);
-  expect(blockedTrace.semanticGeometryObserved).toBe(false);
+  const trace = await readRedrawTrace(page);
+  expect(trace.gridScrollObserved).toBe(false);
+  expect(trace.semanticGeometryBlocked).toBe(false);
+  expect(trace.semanticGeometryObserved).toBe(true);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
   await page.clock.runFor(40);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 1));
+  expect(await firstVisibleBufferLine(page)).toBe(topBeforeScroll + 3);
+
+  const firstFrame = await scrollLayerPixels(page);
+  const firstMovingContent = await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 255, red: 255 });
+  const firstStationaryFloat = await compositeColorBand(page, { blue: 255, green: 255, red: 0 });
+  expect(firstFrame.offset).toBeLessThan(0);
+  expect(firstFrame.offset).toBeGreaterThan(-3);
+  expect(firstFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(firstMovingContent.count).toBeGreaterThan(100);
+  expect(firstMovingContent.minY).not.toBeNull();
+  expect((await colorBand(page, "nvim-scroll-layer", { blue: 255, green: 255, red: 0 })).count).toBe(0);
+  expect(firstStationaryFloat).toEqual(floatBeforeScroll);
+
+  await page.clock.runFor(80);
+  const laterFrame = await scrollLayerPixels(page);
+  const laterMovingContent = await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 255, red: 255 });
+  const laterStationaryFloat = await compositeColorBand(page, { blue: 255, green: 255, red: 0 });
+  expect(laterFrame.frameCount).toBeGreaterThan(firstFrame.frameCount);
+  expect(laterFrame.offset).toBeLessThan(firstFrame.offset);
+  expect(laterFrame.offset).toBeGreaterThan(-3);
+  expect(laterFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(laterFrame.hash).not.toBe(firstFrame.hash);
+  expect(laterMovingContent.count).toBeGreaterThan(100);
+  expect(laterMovingContent.minY).not.toBeNull();
+  const contentTravel = (firstMovingContent.minY ?? 0) - (laterMovingContent.minY ?? 0);
+  expect(contentTravel).toBeGreaterThan(0);
+  expect(contentTravel).toBeLessThan(3 * 20 * laterMovingContent.pixelRatio);
+  expect((await colorBand(page, "nvim-scroll-layer", { blue: 255, green: 255, red: 0 })).count).toBe(0);
+  expect(laterStationaryFloat).toEqual(floatBeforeScroll);
+
+  await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
-  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(blockedAnimationCount));
+  const contentAfterScroll = await colorBand(page, "nvim-grid", { blue: 0, green: 255, red: 255 });
+  expect(contentAfterScroll.count).toBeGreaterThan(100);
+  const finalContentTravel = (contentBeforeScroll.minY ?? 0) - (contentAfterScroll.minY ?? 0);
+  expect(Math.abs(finalContentTravel - 3 * 20 * contentAfterScroll.pixelRatio)).toBeLessThanOrEqual(2);
+  expect(await compositeColorBand(page, { blue: 255, green: 255, red: 0 })).toEqual(floatBeforeScroll);
 });
 
-test("animates semantic scrolling when a visible float is outside the viewport", async ({ page }) => {
+test("animates synthetic semantic scrolling when a visible float is outside the viewport", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await populateScrollableBuffer(page);
-  await configureFullRepaintScrolling(page);
+  await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
   await pointAtGridCenter(page);
