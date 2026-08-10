@@ -7,6 +7,8 @@ const SETTLE_POSITION_EPSILON = 0.01;
 const SETTLE_VELOCITY_EPSILON = 0.1;
 const MAX_FRAME_DELTA_SECONDS = 0.1;
 const MIN_SEMANTIC_VIEWPORT_WIDTH_RATIO = 0.75;
+const VIEWPORT_GEOMETRY_BLOCKED_MARKER = "browser.nvim.viewport-geometry-blocked";
+const VIEWPORT_GEOMETRY_MARKER = "browser.nvim.viewport-geometry";
 
 export interface GridScrollRegion {
   readonly grid: number;
@@ -49,6 +51,9 @@ interface MutableScrollEffect {
   scroll: GridScrollRegion | null;
   semanticScrollDelta: number | null;
   semanticScrollCount: number;
+  semanticGeometryBlocked: boolean;
+  semanticGeometry: GridDamageRegion | null;
+  cursorRow: number | null | undefined;
   invalid: boolean;
   damage: GridDamageRegion[];
 }
@@ -85,6 +90,9 @@ function emptyEffect(): MutableScrollEffect {
     scroll: null,
     semanticScrollDelta: null,
     semanticScrollCount: 0,
+    semanticGeometryBlocked: false,
+    semanticGeometry: null,
+    cursorRow: undefined,
     invalid: false,
     damage: [],
   };
@@ -189,10 +197,11 @@ function inferPrimaryViewportScroll(
   damage: readonly GridDamageRegion[],
   columns: number | null,
   rows: number | null,
+  previousCursorRow: number | null,
   cursorRow: number | null,
   rowDelta: number,
 ): GridScrollRegion | null {
-  if (columns === null || rows === null || cursorRow === null || columns <= 0 || rows <= 0) {
+  if (columns === null || rows === null || columns <= 0 || rows <= 0) {
     return null;
   }
 
@@ -253,10 +262,11 @@ function inferPrimaryViewportScroll(
   if (
     bestStart < 0 ||
     bestIsTied ||
-    cursorRow < bestStart ||
-    cursorRow >= bestStart + bestLength ||
+    ![previousCursorRow, cursorRow].some(
+      (row) => row !== null && row >= bestStart && row < bestStart + bestLength,
+    ) ||
     wideDamageRows.size !== 1 ||
-    !wideDamageRows.has(cursorRow) ||
+    ![previousCursorRow, cursorRow].some((row) => row !== null && wideDamageRows.has(row)) ||
     Math.abs(rowDelta) >= bestLength
   ) {
     return null;
@@ -269,6 +279,52 @@ function inferPrimaryViewportScroll(
     right: columns,
     rowDelta,
   };
+}
+
+function parseViewportGeometry(
+  parameters: readonly unknown[],
+): GridDamageRegion | "blocked" | "invalid" | null {
+  if (parameters[8] === VIEWPORT_GEOMETRY_BLOCKED_MARKER) {
+    return "blocked";
+  }
+  if (parameters[8] !== VIEWPORT_GEOMETRY_MARKER) {
+    return null;
+  }
+  const [top, bottom, left, right] = parameters.slice(9, 13);
+  if (
+    !isInteger(top) ||
+    !isInteger(bottom) ||
+    !isInteger(left) ||
+    !isInteger(right) ||
+    top < 0 ||
+    left < 0 ||
+    bottom <= top ||
+    right <= left
+  ) {
+    return "invalid";
+  }
+  return { grid: PRIMARY_GRID_ID, top, bottom, left, right };
+}
+
+function scrollFromViewportGeometry(
+  geometry: GridDamageRegion,
+  columns: number | null,
+  rows: number | null,
+  rowDelta: number,
+): GridScrollRegion | null {
+  if (
+    columns === null ||
+    rows === null ||
+    geometry.grid !== PRIMARY_GRID_ID ||
+    geometry.top < 0 ||
+    geometry.left < 0 ||
+    geometry.bottom > rows ||
+    geometry.right > columns ||
+    Math.abs(rowDelta) >= geometry.bottom - geometry.top
+  ) {
+    return null;
+  }
+  return { ...geometry, rowDelta };
 }
 
 /** Collects redraw effects until Neovim makes them visible with `flush`. */
@@ -296,22 +352,35 @@ export class RedrawScrollTracker {
 
         if (eventName === "flush") {
           flushed = true;
+          const cursorRow = this.pending.cursorRow === undefined ? this.primaryCursorRow : this.pending.cursorRow;
           if (this.pending.invalid) {
             committed.invalid = true;
             committed.scroll = null;
           } else if (this.pending.scroll !== null) {
             mergeScroll(committed, this.pending.scroll);
+          } else if (this.pending.semanticGeometryBlocked) {
+            committed.invalid = true;
+            committed.scroll = null;
           } else if (this.pending.semanticScrollCount > 1) {
             committed.invalid = true;
             committed.scroll = null;
           } else if (this.pending.semanticScrollDelta !== null) {
-            const scroll = inferPrimaryViewportScroll(
-              this.pending.damage,
-              this.primaryColumns,
-              this.primaryRows,
-              this.primaryCursorRow,
-              this.pending.semanticScrollDelta,
-            );
+            const scroll =
+              this.pending.semanticGeometry === null
+                ? inferPrimaryViewportScroll(
+                    this.pending.damage,
+                    this.primaryColumns,
+                    this.primaryRows,
+                    this.primaryCursorRow,
+                    cursorRow,
+                    this.pending.semanticScrollDelta,
+                  )
+                : scrollFromViewportGeometry(
+                    this.pending.semanticGeometry,
+                    this.primaryColumns,
+                    this.primaryRows,
+                    this.pending.semanticScrollDelta,
+                  );
             if (scroll === null) {
               committed.invalid = true;
               committed.scroll = null;
@@ -321,6 +390,7 @@ export class RedrawScrollTracker {
           } else {
             committed.damage.push(...this.pending.damage);
           }
+          this.primaryCursorRow = cursorRow;
           this.pending = emptyEffect();
           continue;
         }
@@ -345,8 +415,20 @@ export class RedrawScrollTracker {
             this.pending.invalid = true;
             this.pending.scroll = null;
           } else {
+            const geometry = parseViewportGeometry(parameters);
+            if (geometry === "invalid") {
+              this.pending.invalid = true;
+              this.pending.scroll = null;
+              continue;
+            }
+            if (geometry === "blocked") {
+              this.pending.semanticGeometryBlocked = true;
+            }
             this.pending.semanticScrollCount += 1;
             this.pending.semanticScrollDelta ??= scrollDelta;
+            if (geometry !== "blocked") {
+              this.pending.semanticGeometry ??= geometry;
+            }
           }
           continue;
         }
@@ -365,7 +447,7 @@ export class RedrawScrollTracker {
 
         if (eventName === "grid_cursor_goto" && parameters[0] === PRIMARY_GRID_ID) {
           const row = parameters[1];
-          this.primaryCursorRow = isInteger(row) && row >= 0 ? row : null;
+          this.pending.cursorRow = isInteger(row) && row >= 0 ? row : null;
         }
 
         if (

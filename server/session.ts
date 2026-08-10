@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { TextDecoder } from "node:util";
 
+import { decode } from "@msgpack/msgpack";
 import WebSocket, { type RawData } from "ws";
 
 import {
@@ -16,6 +17,37 @@ import { NvimRpcClient, type RpcCloseInfo } from "./rpc";
 interface ApiMetadata {
   readonly version: ApiVersion;
   readonly uiOptions: readonly string[];
+}
+
+interface ViewportGeometryTarget {
+  readonly grid: number;
+  readonly window: unknown;
+}
+
+interface ViewportGeometry extends ViewportGeometryTarget {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
+interface ViewportGeometrySnapshot {
+  readonly geometry: ViewportGeometry | null;
+  readonly stable: boolean;
+}
+
+interface ViewportGeometryObservation {
+  readonly safeToEnrich: boolean;
+  readonly snapshot: ViewportGeometrySnapshot;
+}
+
+type ViewportGeometryResult =
+  | { readonly status: "blocked" | "failed" | "unsupported" }
+  | { readonly geometry: ViewportGeometry; readonly status: "ok" };
+
+interface GridDimensions {
+  readonly columns: number;
+  readonly rows: number;
 }
 
 export interface NvimSessionOptions {
@@ -38,6 +70,81 @@ const INPUT_RETRY_DELAY_MS = 1;
 const MAX_CONSECUTIVE_INPUT_STALLS = 100;
 const MAX_QUEUED_CLIENT_MESSAGES = 512;
 const MAX_WEBSOCKET_BUFFERED_BYTES = MAX_TEXT_BYTES * 4;
+const MAX_VIEWPORT_GEOMETRY_TARGETS_PER_BATCH = 64;
+const MAX_VIEWPORT_GEOMETRY_SNAPSHOTS = 256;
+const VIEWPORT_GEOMETRY_BLOCKED_MARKER = "browser.nvim.viewport-geometry-blocked";
+const VIEWPORT_GEOMETRY_MARKER = "browser.nvim.viewport-geometry";
+const VIEWPORT_GEOMETRY_LUA = `
+local windows = ...
+local tab = vim.api.nvim_get_current_tabpage()
+local float_rectangles = {}
+
+local function border_cell(border, index)
+  local cell = border[index]
+  if type(cell) == 'table' then
+    cell = cell[1]
+  end
+  return type(cell) == 'string' and cell ~= ''
+end
+
+for _, visible_win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+  local config = vim.api.nvim_win_get_config(visible_win)
+  if config.relative ~= '' and not config.hide then
+    local top_border = 0
+    local right_border = 0
+    local bottom_border = 0
+    local left_border = 0
+    if type(config.border) == 'string' then
+      if config.border ~= '' and config.border ~= 'none' then
+        top_border = 1
+        right_border = 1
+        bottom_border = 1
+        left_border = 1
+      end
+    elseif type(config.border) == 'table' and #config.border > 0 then
+      top_border = (border_cell(config.border, 1) or border_cell(config.border, 2) or border_cell(config.border, 3)) and 1 or 0
+      right_border = (border_cell(config.border, 3) or border_cell(config.border, 4) or border_cell(config.border, 5)) and 1 or 0
+      bottom_border = (border_cell(config.border, 5) or border_cell(config.border, 6) or border_cell(config.border, 7)) and 1 or 0
+      left_border = (border_cell(config.border, 7) or border_cell(config.border, 8) or border_cell(config.border, 1)) and 1 or 0
+    end
+    local position = vim.api.nvim_win_get_position(visible_win)
+    float_rectangles[#float_rectangles + 1] = {
+      position[1],
+      position[1] + top_border + vim.api.nvim_win_get_height(visible_win) + bottom_border,
+      position[2],
+      position[2] + left_border + vim.api.nvim_win_get_width(visible_win) + right_border,
+    }
+  end
+end
+
+local results = {}
+for index, win in ipairs(windows) do
+  if not vim.api.nvim_win_is_valid(win) then
+    results[index] = { 'unsupported' }
+  else
+    local config = vim.api.nvim_win_get_config(win)
+    if config.relative ~= '' or config.external or vim.api.nvim_win_get_tabpage(win) ~= tab then
+      results[index] = { 'unsupported' }
+    else
+      local position = vim.api.nvim_win_get_position(win)
+      local winbar = vim.api.nvim_get_option_value('winbar', { win = win })
+      local top = position[1] + (winbar == '' and 0 or 1)
+      local bottom = position[1] + vim.api.nvim_win_get_height(win)
+      local left = position[2]
+      local right = position[2] + vim.api.nvim_win_get_width(win)
+      local blocked = false
+      for _, rectangle in ipairs(float_rectangles) do
+        if rectangle[1] < bottom and rectangle[2] > top and rectangle[3] < right and rectangle[4] > left then
+          blocked = true
+          break
+        end
+      end
+      results[index] = blocked and { 'blocked' } or { 'ok', top, bottom, left, right }
+    end
+  end
+end
+return results
+`;
 
 export interface SessionDiagnostics {
   readonly pid: number | null;
@@ -61,6 +168,235 @@ function defaultSpawn(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function integer(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function nvimHandleId(value: unknown): number | null {
+  if (integer(value)) {
+    return value;
+  }
+  if (typeof value !== "object" || value === null || !("data" in value)) {
+    return null;
+  }
+  const data = (value as { readonly data?: unknown }).data;
+  if (!(data instanceof Uint8Array)) {
+    return null;
+  }
+  try {
+    const decoded = decode(data);
+    return integer(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function viewportGeometryKey(target: ViewportGeometryTarget): string {
+  const window = nvimHandleId(target.window);
+  return `${String(target.grid)}:${String(window ?? "invalid")}`;
+}
+
+function viewportGeometryTargets(events: readonly unknown[]): ViewportGeometryTarget[] {
+  const targets = new Map<string, ViewportGeometryTarget>();
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent) || rawEvent[0] !== "win_viewport") {
+      continue;
+    }
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters)) {
+        continue;
+      }
+      const grid = parameters[0];
+      const window = parameters[1];
+      if (!integer(grid) || nvimHandleId(window) === null) {
+        continue;
+      }
+      const target = { grid, window };
+      targets.set(viewportGeometryKey(target), target);
+    }
+  }
+  return [...targets.values()];
+}
+
+function semanticViewportGeometryKeys(events: readonly unknown[]): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent) || rawEvent[0] !== "win_viewport") {
+      continue;
+    }
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters)) {
+        continue;
+      }
+      const grid = parameters[0];
+      const window = parameters[1];
+      const scrollDelta = parameters[7];
+      if (integer(grid) && nvimHandleId(window) !== null && integer(scrollDelta) && scrollDelta !== 0) {
+        keys.add(viewportGeometryKey({ grid, window }));
+      }
+    }
+  }
+  return keys;
+}
+
+function primaryGridDimensionsUpdate(events: readonly unknown[]): GridDimensions | null | undefined {
+  let update: GridDimensions | null | undefined;
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent)) {
+      continue;
+    }
+    if (rawEvent[0] === "grid_destroy") {
+      if (rawEvent.slice(1).some((parameters) => Array.isArray(parameters) && parameters[0] === 1)) {
+        update = null;
+      }
+      continue;
+    }
+    if (rawEvent[0] !== "grid_resize") {
+      continue;
+    }
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters) || parameters[0] !== 1) {
+        continue;
+      }
+      const columns = parameters[1];
+      const rows = parameters[2];
+      update = integer(columns) && columns > 0 && integer(rows) && rows > 0 ? { columns, rows } : null;
+    }
+  }
+  return update;
+}
+
+function parseViewportGeometry(value: unknown, target: ViewportGeometryTarget): ViewportGeometry | null {
+  if (!Array.isArray(value) || value.length !== 4 || !value.every(integer)) {
+    return null;
+  }
+  const [top, bottom, left, right] = value as [number, number, number, number];
+  if (top < 0 || left < 0 || bottom <= top || right <= left) {
+    return null;
+  }
+  return { ...target, top, bottom, left, right };
+}
+
+function parseViewportGeometryResults(
+  value: unknown,
+  targets: readonly ViewportGeometryTarget[],
+): readonly ViewportGeometryResult[] | null {
+  if (!Array.isArray(value) || value.length !== targets.length) {
+    return null;
+  }
+  const results: ViewportGeometryResult[] = [];
+  for (let index = 0; index < targets.length; index += 1) {
+    const rawResult = value[index];
+    if (!Array.isArray(rawResult)) {
+      return null;
+    }
+    const status = rawResult[0];
+    if (status === "blocked" || status === "unsupported") {
+      if (rawResult.length !== 1) {
+        return null;
+      }
+      results.push({ status });
+      continue;
+    }
+    if (status !== "ok") {
+      return null;
+    }
+    const target = targets[index];
+    if (target === undefined) {
+      return null;
+    }
+    const geometry = parseViewportGeometry(rawResult.slice(1), target);
+    if (geometry === null) {
+      return null;
+    }
+    results.push({ geometry, status });
+  }
+  return results;
+}
+
+function geometryFitsGrid(geometry: ViewportGeometry, dimensions: GridDimensions | null): boolean {
+  return (
+    dimensions !== null &&
+    geometry.bottom <= dimensions.rows &&
+    geometry.right <= dimensions.columns
+  );
+}
+
+function sameViewportGeometry(left: ViewportGeometry | null, right: ViewportGeometry | null): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.grid === right.grid &&
+    nvimHandleId(left.window) === nvimHandleId(right.window) &&
+    left.top === right.top &&
+    left.bottom === right.bottom &&
+    left.left === right.left &&
+    left.right === right.right
+  );
+}
+
+function observeViewportGeometry(
+  previous: ViewportGeometrySnapshot | undefined,
+  geometry: ViewportGeometry | null,
+): ViewportGeometryObservation {
+  if (previous === undefined) {
+    return {
+      safeToEnrich: false,
+      snapshot: { geometry, stable: true },
+    };
+  }
+  if (!sameViewportGeometry(previous.geometry, geometry)) {
+    return {
+      safeToEnrich: false,
+      snapshot: { geometry, stable: false },
+    };
+  }
+  return {
+    safeToEnrich: geometry !== null,
+    snapshot: { geometry, stable: true },
+  };
+}
+
+function enrichViewportEvents(
+  events: readonly unknown[],
+  geometries: ReadonlyMap<string, ViewportGeometry>,
+  blockedKeys: ReadonlySet<string> = new Set(),
+): readonly unknown[] {
+  return events.map((rawEvent) => {
+    if (!Array.isArray(rawEvent) || rawEvent[0] !== "win_viewport") {
+      return rawEvent;
+    }
+    return rawEvent.map((parameters, index) => {
+      if (index === 0 || !Array.isArray(parameters)) {
+        return parameters;
+      }
+      const grid = parameters[0];
+      const window = parameters[1];
+      const scrollDelta = parameters[7];
+      if (!integer(grid) || nvimHandleId(window) === null || !integer(scrollDelta) || scrollDelta === 0) {
+        return parameters;
+      }
+      const key = viewportGeometryKey({ grid, window });
+      const geometry = geometries.get(key);
+      if (geometry !== undefined) {
+        return [
+          ...parameters,
+          VIEWPORT_GEOMETRY_MARKER,
+          geometry.top,
+          geometry.bottom,
+          geometry.left,
+          geometry.right,
+        ];
+      }
+      return blockedKeys.has(key) ? [...parameters, VIEWPORT_GEOMETRY_BLOCKED_MARKER] : parameters;
+    });
+  });
 }
 
 function parseApiMetadata(value: unknown): ApiMetadata {
@@ -166,6 +502,10 @@ export class NvimSession {
   private resolveReady!: () => void;
   private rejectReady!: (error: Error) => void;
   private operationQueue: Promise<void> = Promise.resolve();
+  private redrawSendQueue: Promise<void> = Promise.resolve();
+  private readonly viewportGeometrySnapshots = new Map<string, ViewportGeometrySnapshot>();
+  private viewportGeometryGeneration = 0;
+  private primaryGridDimensions: GridDimensions | null = null;
   private queuedClientMessages = 0;
   private attached = false;
   private closing = false;
@@ -373,12 +713,93 @@ export class NvimSession {
 
   private handleNotification(method: string, parameters: readonly unknown[]): void {
     if (method === "redraw") {
-      this.send({ type: "redraw", events: parameters });
+      const dimensionsUpdate = primaryGridDimensionsUpdate(parameters);
+      if (dimensionsUpdate !== undefined) {
+        this.viewportGeometryGeneration += 1;
+        this.viewportGeometrySnapshots.clear();
+        this.primaryGridDimensions = dimensionsUpdate;
+      }
+      const generation = this.viewportGeometryGeneration;
+      this.redrawSendQueue = this.redrawSendQueue.then(async () => {
+        const events = await this.enrichRedraw(parameters, generation).catch(() => parameters);
+        this.send({ type: "redraw", events });
+      });
       return;
     }
     if (method === "nvim_error_event") {
       const message = parameters.length > 1 ? String(parameters[1]) : "Neovim reported an error";
       this.send({ type: "error", message, fatal: false });
+    }
+  }
+
+  private async enrichRedraw(events: readonly unknown[], generation: number): Promise<readonly unknown[]> {
+    const semanticKeys = semanticViewportGeometryKeys(events);
+    const blockedKeys = new Set(semanticKeys);
+    if (generation !== this.viewportGeometryGeneration) {
+      return enrichViewportEvents(events, new Map(), blockedKeys);
+    }
+    const targets = viewportGeometryTargets(events);
+    const queriedTargets = targets.filter((target) => {
+      const key = viewportGeometryKey(target);
+      const snapshot = this.viewportGeometrySnapshots.get(key);
+      return semanticKeys.has(key) || snapshot === undefined || !snapshot.stable;
+    });
+    if (queriedTargets.length === 0) {
+      return events;
+    }
+    if (queriedTargets.length > MAX_VIEWPORT_GEOMETRY_TARGETS_PER_BATCH) {
+      return enrichViewportEvents(events, new Map(), blockedKeys);
+    }
+
+    const geometries = new Map<string, ViewportGeometry>();
+    const results = await this.resolveViewportGeometries(queriedTargets);
+    if (generation !== this.viewportGeometryGeneration) {
+      return enrichViewportEvents(events, new Map(), blockedKeys);
+    }
+    for (let index = 0; index < queriedTargets.length; index += 1) {
+      const target = queriedTargets[index];
+      const result = results[index];
+      if (target === undefined || result === undefined || result.status === "blocked" || result.status === "failed") {
+        continue;
+      }
+      const key = viewportGeometryKey(target);
+      const geometry = result.status === "ok" && geometryFitsGrid(result.geometry, this.primaryGridDimensions)
+        ? result.geometry
+        : null;
+      const observation = observeViewportGeometry(this.viewportGeometrySnapshots.get(key), geometry);
+      this.rememberViewportGeometry(key, observation.snapshot);
+      if (semanticKeys.has(key) && observation.safeToEnrich && geometry !== null) {
+        geometries.set(key, geometry);
+        blockedKeys.delete(key);
+      }
+    }
+    return geometries.size === 0 && blockedKeys.size === 0
+      ? events
+      : enrichViewportEvents(events, geometries, blockedKeys);
+  }
+
+  private async resolveViewportGeometries(
+    targets: readonly ViewportGeometryTarget[],
+  ): Promise<readonly ViewportGeometryResult[]> {
+    try {
+      const value = await this.rpc.request<unknown>("nvim_exec_lua", [
+        VIEWPORT_GEOMETRY_LUA,
+        [targets.map((target) => target.window)],
+      ]);
+      return parseViewportGeometryResults(value, targets) ?? targets.map(() => ({ status: "failed" as const }));
+    } catch {
+      return targets.map(() => ({ status: "failed" as const }));
+    }
+  }
+
+  private rememberViewportGeometry(key: string, snapshot: ViewportGeometrySnapshot): void {
+    this.viewportGeometrySnapshots.delete(key);
+    this.viewportGeometrySnapshots.set(key, snapshot);
+    if (this.viewportGeometrySnapshots.size > MAX_VIEWPORT_GEOMETRY_SNAPSHOTS) {
+      const oldestKey = this.viewportGeometrySnapshots.keys().next().value as string | undefined;
+      if (oldestKey !== undefined) {
+        this.viewportGeometrySnapshots.delete(oldestKey);
+      }
     }
   }
 
@@ -449,4 +870,15 @@ export function createNvimSession(socket: WebSocket, options: NvimSessionOptions
   return new NvimSession(socket, options);
 }
 
-export const sessionInternals = { parseApiMetadata, remainingInputAfterBytes, writeNvimInput };
+export const sessionInternals = {
+  enrichViewportEvents,
+  geometryFitsGrid,
+  observeViewportGeometry,
+  parseApiMetadata,
+  parseViewportGeometry,
+  parseViewportGeometryResults,
+  primaryGridDimensionsUpdate,
+  remainingInputAfterBytes,
+  viewportGeometryTargets,
+  writeNvimInput,
+};

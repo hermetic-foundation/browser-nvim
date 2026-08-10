@@ -157,6 +157,93 @@ describe("redraw scroll tracking", () => {
       scroll: { grid: 1, top: 1, bottom: 5, rowDelta: -1 },
       cancelAnimation: false,
     });
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["line 004"]], false],
+          [1, 2, 0, [["line 005"]], false],
+          [1, 3, 0, [["old cursor", 0, 10]], false],
+          [1, 4, 0, [["line 007"]], false],
+        ],
+        ["grid_cursor_goto", [1, 1, 0]],
+        ["win_viewport", [2, 1000, 3, 7, 5, 0, 200, 2]],
+        ["flush", []],
+      ]),
+    ).toMatchObject({
+      scroll: { grid: 1, top: 1, bottom: 5, rowDelta: 2 },
+      cancelAnimation: false,
+    });
+  });
+
+  it("uses API-enriched window geometry when configured damage includes global chrome", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 80, 24]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["winbar", 0, 80]], false],
+          [1, 2, 0, [["text"]], false],
+          [1, 10, 0, [["old cursor", 0, 80]], false],
+          [1, 12, 0, [["new cursor", 0, 80]], false],
+          [1, 22, 0, [["text"]], false],
+          [1, 23, 0, [["status", 0, 80]], false],
+        ],
+        ["grid_cursor_goto", [1, 12, 0]],
+        [
+          "win_viewport",
+          [2, 1000, 3, 26, 14, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 23, 0, 80],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: { grid: 1, top: 2, bottom: 23, left: 0, right: 80, rowDelta: 3 },
+      damage: [],
+      cancelAnimation: false,
+    });
+  });
+
+  it("blocks ambiguous semantic fallback without suppressing an exact grid copy", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["line 002"]], false],
+          [1, 2, 0, [["line 003"]], false],
+          [1, 3, 0, [["cursor", 0, 10]], false],
+          [1, 4, 0, [["line 005"]], false],
+        ],
+        ["grid_cursor_goto", [1, 3, 0]],
+        [
+          "win_viewport",
+          [2, 1000, 1, 5, 3, 0, 200, 1, "browser.nvim.viewport-geometry-blocked"],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: true });
+
+    expect(
+      tracker.observe([
+        ["grid_scroll", [1, 1, 5, 0, 10, 1, 0]],
+        [
+          "win_viewport",
+          [2, 1000, 2, 6, 4, 0, 200, 1, "browser.nvim.viewport-geometry-blocked"],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: { grid: 1, top: 1, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      damage: [],
+      cancelAnimation: false,
+    });
   });
 
   it("prefers exact grid-copy geometry and rejects ambiguous semantic viewports", () => {

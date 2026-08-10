@@ -55,10 +55,12 @@ command-line argument can set another value. The bridge also defines
 
 This is a visual transition for the single composed `ext_linegrid`: Neovim may
 also use `grid_scroll` for non-viewport cell copies. When a configuration forces
-a full window repaint and omits that optional copy event, the renderer combines
-the semantic viewport delta with the repainted primary-grid rows. Exact geometry
-for overlapping or independently scrolling windows would require a future
-`ext_multigrid` renderer, so narrow split-local semantic repaints safely snap.
+a full window repaint and omits that optional copy event, the bridge enriches the
+semantic viewport delta with freshly queried Neovim API geometry after confirming
+that it matches the prior window layout. Layout transitions, visible floating
+windows, failed geometry checks, and batches that scroll multiple windows together
+snap instead of translating ambiguous composed pixels. Independent multi-window
+and overlay animation would require a future `ext_multigrid` renderer.
 
 ## Run
 
