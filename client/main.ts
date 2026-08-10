@@ -12,7 +12,12 @@ import {
   pointerButtonToNvim,
   wheelToNvim,
 } from "./input";
-import { CanvasGridRenderer, type GridDimensions } from "./renderer";
+import {
+  CanvasGridRenderer,
+  redrawRenderDamage,
+  type GridDimensions,
+  type GridRenderRegion,
+} from "./renderer";
 import { CanvasScrollAnimator, RedrawScrollTracker } from "./scroll";
 
 function element<Type extends Element>(selector: string, constructor: { new (): Type }): Type {
@@ -52,6 +57,7 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 let connection: NvimConnection | null = null;
 let lastRequestedSize: GridDimensions | null = null;
 let lastRenderedRevision = 0;
+let pendingRenderRegions: GridRenderRegion[] | null = null;
 let renderFrame: number | null = null;
 let resizeFrame: number | null = null;
 let activePointer: { readonly id: number; readonly button: "left" | "middle" | "right" } | null = null;
@@ -110,7 +116,8 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
 
 function render(): void {
   renderFrame = null;
-  const snapshot = renderer.render(gridState);
+  const snapshot = renderer.render(gridState, pendingRenderRegions);
+  pendingRenderRegions = [];
   lastRenderedRevision = snapshot.revision;
   cursorDecorationAnimator.commit();
   scrollAnimator.commit(renderer.metrics);
@@ -411,6 +418,20 @@ async function start(): Promise<void> {
           }
         }
         gridState.applyRedraw(events);
+        const renderDamage = redrawRenderDamage(events);
+        if (scrollDecision.cancelAnimation || renderDamage.forceFullRender) {
+          pendingRenderRegions = null;
+        } else if (pendingRenderRegions !== null) {
+          pendingRenderRegions.push(...renderDamage.regions);
+          if (scrollDecision.scroll !== null) {
+            pendingRenderRegions.push({
+              top: scrollDecision.scroll.top,
+              bottom: scrollDecision.scroll.bottom,
+              left: scrollDecision.scroll.left,
+              right: scrollDecision.scroll.right,
+            });
+          }
+        }
       }
       if (commits.length > 0) {
         scheduleRender();

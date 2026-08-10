@@ -20,7 +20,7 @@ applied in protocol order and painted only after Neovim's `flush` event.
 ## Features
 
 - `ext_linegrid` rendering with 24-bit colors, highlight styles, cursor modes,
-  scrolling, wide characters, and high-DPI canvas backing
+  scrolling, wide characters, damage-aware painting, and high-DPI canvas backing
 - Neovide-inspired smooth vertical scrolling with a critically damped spring,
   independent two-axis cursor motion, interruption-safe retargeting, and
   automatic reduced-motion support

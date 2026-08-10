@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { NvimGridState } from "./grid";
-import { blendRgb, clampGridDimensions, colorToCss } from "./renderer";
+import { blendRgb, clampGridDimensions, colorToCss, redrawRenderDamage } from "./renderer";
 import { CanvasGridRenderer } from "./renderer";
 
 type DrawOperation =
@@ -99,6 +99,36 @@ describe("canvas renderer helpers", () => {
     expect(clampGridDimensions(5_000, 5_000)).toEqual({ columns: 1_000, rows: 500 });
   });
 
+  it("tracks copied scroll cells and independent status damage", () => {
+    expect(
+      redrawRenderDamage([
+        ["grid_scroll", [1, 1, 4, 0, 5, 1, 0]],
+        ["grid_line", [1, 4, 0, [["S", 0, 5]], false]],
+        ["grid_line", [2, 0, 0, [["ignored", 0]], false]],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      forceFullRender: false,
+      regions: [
+        { top: 1, bottom: 4, left: 0, right: 5 },
+        { top: 4, bottom: 5, left: 0, right: 5 },
+      ],
+    });
+  });
+
+  it("forces a full render for global colors, highlights, and primary-grid lifecycle events", () => {
+    for (const event of [
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["hl_attr_define", [4, { foreground: 0xff0000 }, {}, []]],
+      ["grid_resize", [1, 80, 24]],
+      ["grid_clear", [1]],
+      ["grid_destroy", [1]],
+    ]) {
+      expect(redrawRenderDamage([event, ["flush", []]]).forceFullRender).toBe(true);
+    }
+    expect(redrawRenderDamage([["grid_clear", [2]], ["flush", []]]).forceFullRender).toBe(false);
+  });
+
   it("paints every cell background before drawing wide glyphs", () => {
     const { operations, renderer } = recordingRenderer();
     const state = gridState([
@@ -166,5 +196,117 @@ describe("canvas renderer helpers", () => {
     expect(operations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
     expect(cursorOperations.filter((operation) => operation.kind === "fillRect")).toHaveLength(1);
     expect(cursorOperations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
+  });
+
+  it("repaints only damaged primary-grid cells after the initial frame", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 5, 3]],
+      [
+        "grid_line",
+        [1, 0, 0, [["a", 0, 5]], false],
+        [1, 1, 0, [["b", 0, 5]], false],
+        [1, 2, 0, [["c", 0, 5]], false],
+      ],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(50, 60, 1);
+    renderer.render(state);
+    state.applyRedraw([
+      ["grid_line", [1, 1, 2, [["Z", 0]], false]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+
+    renderer.render(state, [{ top: 1, bottom: 2, left: 2, right: 3 }]);
+
+    const backgrounds = operations.filter(
+      (operation) => operation.kind === "fillRect" && operation.width === 10.5,
+    );
+    expect(backgrounds).toHaveLength(3);
+    expect(backgrounds.every((operation) => operation.kind === "fillRect" && operation.y === 20)).toBe(true);
+    expect(operations.filter((operation) => operation.kind === "fillText").map((operation) =>
+      operation.kind === "fillText" ? operation.text : "",
+    )).toEqual(["b", "Z", "b"]);
+  });
+
+  it("merges overlapping damage and paints every background before glyph content", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 5, 1]],
+      ["grid_line", [1, 0, 0, [["a", 0], ["b", 0], ["c", 0], ["d", 0], ["e", 0]], false]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(50, 20, 1);
+    renderer.render(state);
+    state.applyRedraw([
+      ["grid_line", [1, 0, 1, [["X", 0], ["Y", 0]], false]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+
+    renderer.render(state, [
+      { top: 0, bottom: 1, left: 1, right: 2 },
+      { top: 0, bottom: 1, left: 2, right: 3 },
+    ]);
+
+    const backgrounds = operations.flatMap((operation, index) =>
+      operation.kind === "fillRect" && operation.width === 10.5 ? [index] : [],
+    );
+    const glyphs = operations.flatMap((operation, index) => operation.kind === "fillText" ? [index] : []);
+    expect(backgrounds).toHaveLength(4);
+    expect(glyphs).toHaveLength(4);
+    expect(Math.max(...backgrounds)).toBeLessThan(Math.min(...glyphs));
+    expect(operations.filter((operation) => operation.kind === "fillText").map((operation) =>
+      operation.kind === "fillText" ? operation.text : "",
+    )).toEqual(["a", "X", "Y", "d"]);
+  });
+
+  it("repaints fully after default-color and same-backing-size metric changes", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 5, 1]],
+      ["grid_line", [1, 0, 0, [["a", 0, 5]], false]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(49.1, 20, 1);
+    renderer.render(state);
+
+    state.applyRedraw([
+      ["default_colors_set", [0xeeeeee, 0x111111, 0xeeeeee, 0, 0]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+    renderer.render(state, []);
+    expect(operations.filter((operation) => operation.kind === "fillText")).toHaveLength(5);
+
+    operations.length = 0;
+    renderer.updateViewport(49.9, 20, 1);
+    renderer.render(state, []);
+    expect(operations.filter((operation) => operation.kind === "fillText")).toHaveLength(5);
+  });
+
+  it("updates only the separate cursor layer when there is no grid damage", () => {
+    const { cursorOperations, operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 2, 1]],
+      ["grid_line", [1, 0, 0, [["A", 0], ["B", 0]], false]],
+      ["grid_cursor_goto", [1, 0, 0]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(20, 20, 1);
+    renderer.render(state);
+    state.applyRedraw([["grid_cursor_goto", [1, 0, 1]], ["flush", []]]);
+    operations.length = 0;
+    cursorOperations.length = 0;
+
+    renderer.render(state, []);
+
+    expect(operations).toEqual([]);
+    expect(cursorOperations.filter((operation) => operation.kind === "fillRect")).toHaveLength(1);
   });
 });

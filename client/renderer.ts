@@ -1,5 +1,5 @@
 import { MAX_GRID_COLUMNS, MAX_GRID_ROWS, MIN_GRID_COLUMNS, MIN_GRID_ROWS } from "../shared/protocol";
-import type { GridCell, NvimUiSnapshot, ResolvedHighlight } from "./grid";
+import type { GridCell, GridRowSnapshot, NvimUiSnapshot, ResolvedHighlight } from "./grid";
 import { NvimGridState, PRIMARY_GRID_ID } from "./grid";
 
 const FONT_SIZE = 14;
@@ -16,6 +16,18 @@ export interface GridDimensions {
 export interface GridPoint {
   readonly column: number;
   readonly row: number;
+}
+
+export interface GridRenderRegion {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
+export interface RedrawRenderDamage {
+  readonly forceFullRender: boolean;
+  readonly regions: readonly GridRenderRegion[];
 }
 
 export interface RendererMetrics extends GridDimensions {
@@ -48,6 +60,140 @@ export function clampGridDimensions(columns: number, rows: number): GridDimensio
   };
 }
 
+function integer(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value);
+}
+
+function primaryGridLineDamage(parameters: readonly unknown[]): GridRenderRegion | "invalid" | null {
+  if (parameters[0] !== PRIMARY_GRID_ID) {
+    return null;
+  }
+  const row = parameters[1];
+  const column = parameters[2];
+  const cells = parameters[3];
+  if (!integer(row) || row < 0 || !integer(column) || column < 0 || !Array.isArray(cells)) {
+    return "invalid";
+  }
+
+  let width = 0;
+  for (const rawCell of cells) {
+    if (!Array.isArray(rawCell) || typeof rawCell[0] !== "string") {
+      return "invalid";
+    }
+    const repeat = integer(rawCell[2]) && rawCell[2] > 0 ? rawCell[2] : 1;
+    width += repeat;
+  }
+  return width === 0 ? null : { top: row, bottom: row + 1, left: column, right: column + width };
+}
+
+function primaryGridScrollDamage(parameters: readonly unknown[]): GridRenderRegion | "invalid" | null {
+  if (parameters[0] !== PRIMARY_GRID_ID) {
+    return null;
+  }
+  const [top, bottom, left, right, rowDelta, columnDelta] = parameters.slice(1, 7);
+  if (
+    !integer(top) ||
+    !integer(bottom) ||
+    !integer(left) ||
+    !integer(right) ||
+    !integer(rowDelta) ||
+    !integer(columnDelta) ||
+    top < 0 ||
+    left < 0 ||
+    bottom <= top ||
+    right <= left
+  ) {
+    return "invalid";
+  }
+  return rowDelta === 0 && columnDelta === 0 ? null : { top, bottom, left, right };
+}
+
+/** Returns every primary-grid pixel mutation in a flushed redraw batch. */
+export function redrawRenderDamage(events: readonly unknown[]): RedrawRenderDamage {
+  const regions: GridRenderRegion[] = [];
+  let forceFullRender = false;
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent) || typeof rawEvent[0] !== "string") {
+      continue;
+    }
+    const eventName = rawEvent[0];
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters)) {
+        continue;
+      }
+      if (eventName === "default_colors_set" || eventName === "hl_attr_define") {
+        forceFullRender = true;
+        continue;
+      }
+      if (
+        (eventName === "grid_resize" || eventName === "grid_clear" || eventName === "grid_destroy") &&
+        parameters[0] === PRIMARY_GRID_ID
+      ) {
+        forceFullRender = true;
+        continue;
+      }
+      const damage =
+        eventName === "grid_line"
+          ? primaryGridLineDamage(parameters)
+          : eventName === "grid_scroll"
+            ? primaryGridScrollDamage(parameters)
+            : null;
+      if (damage === "invalid") {
+        forceFullRender = true;
+      } else if (damage !== null) {
+        regions.push(damage);
+      }
+    }
+  }
+  return { forceFullRender, regions };
+}
+
+function normalizedDirtyRegions(
+  regions: readonly GridRenderRegion[],
+  width: number,
+  height: number,
+): GridRenderRegion[] {
+  const spansByRow = new Map<number, Array<{ left: number; right: number }>>();
+  for (const region of regions) {
+    if (![region.top, region.bottom, region.left, region.right].every(Number.isFinite)) {
+      continue;
+    }
+    const top = Math.max(0, Math.min(height, Math.floor(region.top)));
+    const bottom = Math.max(0, Math.min(height, Math.ceil(region.bottom)));
+    const left = Math.max(0, Math.min(width, Math.floor(region.left) - 1));
+    const right = Math.max(0, Math.min(width, Math.ceil(region.right) + 1));
+    if (bottom <= top || right <= left) {
+      continue;
+    }
+    for (let row = top; row < bottom; row += 1) {
+      const spans = spansByRow.get(row) ?? [];
+      spans.push({ left, right });
+      spansByRow.set(row, spans);
+    }
+  }
+
+  const normalized: GridRenderRegion[] = [];
+  for (const [row, spans] of [...spansByRow.entries()].sort(([left], [right]) => left - right)) {
+    spans.sort((left, right) => left.left - right.left || left.right - right.right);
+    let merged: { left: number; right: number } | null = null;
+    for (const span of spans) {
+      if (merged === null) {
+        merged = { ...span };
+      } else if (span.left <= merged.right) {
+        merged.right = Math.max(merged.right, span.right);
+      } else {
+        normalized.push({ top: row, bottom: row + 1, ...merged });
+        merged = { ...span };
+      }
+    }
+    if (merged !== null) {
+      normalized.push({ top: row, bottom: row + 1, ...merged });
+    }
+  }
+  return normalized;
+}
+
 export class CanvasGridRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
@@ -60,6 +206,11 @@ export class CanvasGridRenderer {
   private columns = MIN_GRID_COLUMNS;
   private rows = MIN_GRID_ROWS;
   private focused = true;
+  private hasRenderedGrid = false;
+  private renderedGridWidth: number | null = null;
+  private renderedGridHeight: number | null = null;
+  private renderedDefaultForeground: number | null = null;
+  private renderedDefaultBackground: number | null = null;
 
   public constructor(canvas: HTMLCanvasElement, cursorCanvas: HTMLCanvasElement | null = null) {
     const context = canvas.getContext("2d", { alpha: false });
@@ -91,13 +242,25 @@ export class CanvasGridRenderer {
   }
 
   public updateViewport(width: number, height: number, pixelRatio = window.devicePixelRatio || 1): GridDimensions {
-    this.viewportWidth = Math.max(1, width);
-    this.viewportHeight = Math.max(1, height);
-    this.pixelRatio = Math.max(1, pixelRatio);
+    const viewportWidth = Math.max(1, width);
+    const viewportHeight = Math.max(1, height);
+    const resolvedPixelRatio = Math.max(1, pixelRatio);
 
     this.context.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
-    this.cellWidth = Math.max(1, this.context.measureText("M").width);
-    const dimensions = clampGridDimensions(this.viewportWidth / this.cellWidth, this.viewportHeight / LINE_HEIGHT);
+    const cellWidth = Math.max(1, this.context.measureText("M").width);
+    if (
+      viewportWidth !== this.viewportWidth ||
+      viewportHeight !== this.viewportHeight ||
+      resolvedPixelRatio !== this.pixelRatio ||
+      cellWidth !== this.cellWidth
+    ) {
+      this.hasRenderedGrid = false;
+    }
+    this.viewportWidth = viewportWidth;
+    this.viewportHeight = viewportHeight;
+    this.pixelRatio = resolvedPixelRatio;
+    this.cellWidth = cellWidth;
+    const dimensions = clampGridDimensions(viewportWidth / cellWidth, viewportHeight / LINE_HEIGHT);
     this.columns = dimensions.columns;
     this.rows = dimensions.rows;
 
@@ -106,6 +269,7 @@ export class CanvasGridRenderer {
     if (this.canvas.width !== backingWidth || this.canvas.height !== backingHeight) {
       this.canvas.width = backingWidth;
       this.canvas.height = backingHeight;
+      this.hasRenderedGrid = false;
     }
     if (
       this.cursorCanvas !== null &&
@@ -137,56 +301,117 @@ export class CanvasGridRenderer {
     };
   }
 
-  public render(state: NvimGridState): NvimUiSnapshot {
+  /** Repaints the whole grid by default, or only the supplied primary-grid regions after an initial frame. */
+  public render(
+    state: NvimGridState,
+    dirtyRegions: readonly GridRenderRegion[] | null = null,
+  ): NvimUiSnapshot {
     const snapshot = state.snapshot();
     const defaultForeground = snapshot.defaultColors?.foreground ?? FALLBACK_FOREGROUND;
     const defaultBackground = snapshot.defaultColors?.background ?? FALLBACK_BACKGROUND;
     const context = this.context;
+    const grid = snapshot.primaryGrid;
+    const fullRender =
+      dirtyRegions === null ||
+      !this.hasRenderedGrid ||
+      this.renderedGridWidth !== (grid?.width ?? null) ||
+      this.renderedGridHeight !== (grid?.height ?? null) ||
+      this.renderedDefaultForeground !== defaultForeground ||
+      this.renderedDefaultBackground !== defaultBackground;
 
     context.save();
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-    context.fillStyle = colorToCss(defaultBackground, FALLBACK_BACKGROUND);
-    context.fillRect(0, 0, this.viewportWidth, this.viewportHeight);
+    if (fullRender) {
+      context.fillStyle = colorToCss(defaultBackground, FALLBACK_BACKGROUND);
+      context.fillRect(0, 0, this.viewportWidth, this.viewportHeight);
+    }
 
-    const grid = snapshot.primaryGrid;
     if (grid !== null) {
       this.columns = grid.width;
       this.rows = grid.height;
       context.beginPath();
       context.rect(0, 0, Math.min(this.viewportWidth, grid.width * this.cellWidth), Math.min(this.viewportHeight, grid.height * LINE_HEIGHT));
       context.clip();
-
-      for (let rowIndex = 0; rowIndex < grid.rows.length; rowIndex += 1) {
-        const row = grid.rows[rowIndex];
-        if (row === undefined) {
-          continue;
-        }
-        for (let column = 0; column < row.cells.length; column += 1) {
-          const cell = row.cells[column];
-          if (cell !== undefined) {
-            this.drawCellBackground(context, state, cell, rowIndex, column, defaultBackground);
-          }
-        }
+      const regions = fullRender
+        ? [{ top: 0, bottom: grid.height, left: 0, right: grid.width }]
+        : normalizedDirtyRegions(dirtyRegions, grid.width, grid.height);
+      for (const region of regions) {
+        this.drawGridRegionBackgrounds(context, state, grid.rows, region, defaultBackground);
       }
-      for (let rowIndex = 0; rowIndex < grid.rows.length; rowIndex += 1) {
-        const row = grid.rows[rowIndex];
-        if (row === undefined) {
-          continue;
-        }
-        for (let column = 0; column < row.cells.length; column += 1) {
-          const cell = row.cells[column];
-          if (cell !== undefined) {
-            this.drawCellContent(context, state, cell, rowIndex, column, defaultForeground);
-          }
-        }
+      for (const region of regions) {
+        this.drawGridRegionContents(context, state, grid.rows, region, defaultForeground);
       }
       if (this.cursorContext === null) {
         this.drawCursor(context, state, snapshot, defaultForeground, defaultBackground);
       }
     }
     context.restore();
+    this.hasRenderedGrid = true;
+    this.renderedGridWidth = grid?.width ?? null;
+    this.renderedGridHeight = grid?.height ?? null;
+    this.renderedDefaultForeground = defaultForeground;
+    this.renderedDefaultBackground = defaultBackground;
     this.renderCursorLayer(state, snapshot, defaultForeground, defaultBackground);
     return snapshot;
+  }
+
+  private clipGridRegion(context: CanvasRenderingContext2D, region: GridRenderRegion): void {
+    context.beginPath();
+    context.rect(
+      region.left * this.cellWidth,
+      region.top * LINE_HEIGHT,
+      (region.right - region.left) * this.cellWidth,
+      (region.bottom - region.top) * LINE_HEIGHT,
+    );
+    context.clip();
+  }
+
+  private drawGridRegionBackgrounds(
+    context: CanvasRenderingContext2D,
+    state: NvimGridState,
+    rows: readonly GridRowSnapshot[],
+    region: GridRenderRegion,
+    defaultBackground: number,
+  ): void {
+    context.save();
+    this.clipGridRegion(context, region);
+    for (let rowIndex = region.top; rowIndex < region.bottom; rowIndex += 1) {
+      const row = rows[rowIndex];
+      if (row === undefined) {
+        continue;
+      }
+      for (let column = region.left; column < region.right; column += 1) {
+        const cell = row.cells[column];
+        if (cell !== undefined) {
+          this.drawCellBackground(context, state, cell, rowIndex, column, defaultBackground);
+        }
+      }
+    }
+    context.restore();
+  }
+
+  private drawGridRegionContents(
+    context: CanvasRenderingContext2D,
+    state: NvimGridState,
+    rows: readonly GridRowSnapshot[],
+    region: GridRenderRegion,
+    defaultForeground: number,
+  ): void {
+    context.save();
+    this.clipGridRegion(context, region);
+    for (let rowIndex = region.top; rowIndex < region.bottom; rowIndex += 1) {
+      const row = rows[rowIndex];
+      if (row === undefined) {
+        continue;
+      }
+      for (let column = region.left; column < region.right; column += 1) {
+        const cell = row.cells[column];
+        if (cell !== undefined) {
+          this.drawCellContent(context, state, cell, rowIndex, column, defaultForeground);
+        }
+      }
+    }
+    context.restore();
   }
 
   private drawCellBackground(
