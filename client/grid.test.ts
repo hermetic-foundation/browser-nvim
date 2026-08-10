@@ -1,6 +1,42 @@
 import { describe, expect, it } from "vitest";
 
-import { NvimGridState, PRIMARY_GRID_ID } from "./grid";
+import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID } from "./grid";
+
+describe("FlushedRedrawBatcher", () => {
+  it("holds split notifications and post-flush tails until their own flush", () => {
+    const batcher = new FlushedRedrawBatcher();
+
+    expect(batcher.push([["grid_resize", [1, 5, 2]]])).toEqual([]);
+    expect(
+      batcher.push([
+        ["grid_line", [1, 0, 0, [["a"]], false], [1, 1, 0, [["b"]], false]],
+        ["flush", []],
+        ["grid_scroll", [1, 0, 2, 0, 5, 1, 0]],
+      ]),
+    ).toEqual([
+      [
+        ["grid_resize", [1, 5, 2]],
+        ["grid_line", [1, 0, 0, [["a"]], false]],
+        ["grid_line", [1, 1, 0, [["b"]], false]],
+        ["flush", []],
+      ],
+    ]);
+    expect(batcher.push([["flush", []], ["flush", []]])).toEqual([
+      [
+        ["grid_scroll", [1, 0, 2, 0, 5, 1, 0]],
+        ["flush", []],
+      ],
+      [["flush", []]],
+    ]);
+  });
+
+  it("drops an unfinished redraw when reset", () => {
+    const batcher = new FlushedRedrawBatcher();
+    batcher.push([["grid_clear", [1]]]);
+    batcher.reset();
+    expect(batcher.push([["flush", []]])).toEqual([[["flush", []]]]);
+  });
+});
 
 describe("NvimGridState", () => {
   it("applies grouped redraw tuples in order and revises only on flush", () => {

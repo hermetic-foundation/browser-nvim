@@ -1,5 +1,38 @@
 export const PRIMARY_GRID_ID = 1;
 
+/** Buffers redraw tuples so consumers never observe state newer than Neovim's latest `flush`. */
+export class FlushedRedrawBatcher {
+  private pending: unknown[][] = [];
+
+  public push(events: readonly unknown[]): readonly (readonly unknown[])[] {
+    const commits: unknown[][] = [];
+
+    for (const rawEvent of events) {
+      if (!Array.isArray(rawEvent) || typeof rawEvent[0] !== "string") {
+        continue;
+      }
+      const eventName = rawEvent[0];
+      for (let index = 1; index < rawEvent.length; index += 1) {
+        const parameters = rawEvent[index];
+        if (!Array.isArray(parameters)) {
+          continue;
+        }
+        this.pending.push([eventName, parameters]);
+        if (eventName === "flush") {
+          commits.push(this.pending);
+          this.pending = [];
+        }
+      }
+    }
+
+    return commits;
+  }
+
+  public reset(): void {
+    this.pending = [];
+  }
+}
+
 export interface GridCell {
   readonly text: string;
   readonly highlightId: number;

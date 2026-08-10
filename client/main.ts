@@ -1,7 +1,7 @@
 import "./style.css";
 
 import { connectNvim, type NvimConnection } from "./connection";
-import { NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
+import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import {
   CompositionInput,
   formatMouseModifiers,
@@ -11,6 +11,7 @@ import {
   wheelToNvim,
 } from "./input";
 import { CanvasGridRenderer, type GridDimensions } from "./renderer";
+import { CanvasScrollAnimator, RedrawScrollTracker } from "./scroll";
 
 function element<Type extends Element>(selector: string, constructor: { new (): Type }): Type {
   const value = document.querySelector(selector);
@@ -22,6 +23,8 @@ function element<Type extends Element>(selector: string, constructor: { new (): 
 
 const frame = element("#editor-frame", HTMLElement);
 const canvas = element("#nvim-grid", HTMLCanvasElement);
+const scrollCanvas = element("#nvim-scroll-layer", HTMLCanvasElement);
+const cursorCanvas = element("#nvim-cursor-layer", HTMLCanvasElement);
 const input = element("#nvim-input", HTMLTextAreaElement);
 const mirror = element("#screen-reader-grid", HTMLPreElement);
 const status = element("#session-status", HTMLElement);
@@ -32,11 +35,16 @@ const overlay = element("#connection-overlay", HTMLElement);
 const overlayMessage = element("#overlay-message", HTMLElement);
 
 const gridState = new NvimGridState();
-const renderer = new CanvasGridRenderer(canvas);
+const redrawBatcher = new FlushedRedrawBatcher();
+const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
+const scrollTracker = new RedrawScrollTracker();
+const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, cursorCanvas);
 const composition = new CompositionInput();
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 let connection: NvimConnection | null = null;
 let lastRequestedSize: GridDimensions | null = null;
+let lastRenderedRevision = 0;
 let renderFrame: number | null = null;
 let resizeFrame: number | null = null;
 let activePointer: { readonly id: number; readonly button: "left" | "middle" | "right" } | null = null;
@@ -95,7 +103,10 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
 
 function render(): void {
   renderFrame = null;
-  publishSnapshot(renderer.render(gridState));
+  const snapshot = renderer.render(gridState);
+  lastRenderedRevision = snapshot.revision;
+  scrollAnimator.commit(renderer.metrics, snapshot.cursor);
+  publishSnapshot(snapshot);
 }
 
 function scheduleRender(): void {
@@ -104,9 +115,18 @@ function scheduleRender(): void {
   }
 }
 
+function renderPendingState(): void {
+  if (renderFrame !== null) {
+    cancelAnimationFrame(renderFrame);
+    renderFrame = null;
+  }
+  render();
+}
+
 function updateViewport(): GridDimensions {
   const bounds = frame.getBoundingClientRect();
   const dimensions = renderer.updateViewport(bounds.width, bounds.height);
+  scrollAnimator.resize();
   sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
   scheduleRender();
 
@@ -304,6 +324,14 @@ input.addEventListener("blur", () => {
 const resizeObserver = new ResizeObserver(scheduleResize);
 resizeObserver.observe(frame);
 
+scrollAnimator.setReducedMotion(reducedMotion.matches);
+reducedMotion.addEventListener("change", (event) => scrollAnimator.setReducedMotion(event.matches));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    scrollAnimator.cancel();
+  }
+});
+
 async function start(): Promise<void> {
   await document.fonts.ready;
   const initialSize = updateViewport();
@@ -326,7 +354,20 @@ async function start(): Promise<void> {
       focusEditor();
     },
     onRedraw: (message) => {
-      if (gridState.applyRedraw(message.events) !== null) {
+      const commits = redrawBatcher.push(message.events);
+      for (const events of commits) {
+        const scrollDecision = scrollTracker.observe(events);
+        if (scrollDecision.cancelAnimation) {
+          scrollAnimator.cancel();
+        } else if (scrollDecision.scroll !== null) {
+          if (gridState.revision !== lastRenderedRevision && !scrollAnimator.hasPendingAnimation) {
+            renderPendingState();
+          }
+          scrollAnimator.prepare(scrollDecision.scroll, renderer.metrics);
+        }
+        gridState.applyRedraw(events);
+      }
+      if (commits.length > 0) {
         scheduleRender();
       }
     },
@@ -338,6 +379,9 @@ async function start(): Promise<void> {
       }
     },
     onExit: (message) => {
+      redrawBatcher.reset();
+      scrollTracker.reset();
+      scrollAnimator.cancel();
       setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
       overlay.dataset.state = "error";
       overlay.hidden = false;
@@ -350,6 +394,7 @@ void start().catch((error: unknown) => showFailure(error instanceof Error ? erro
 
 window.addEventListener("beforeunload", () => {
   resizeObserver.disconnect();
+  scrollAnimator.destroy();
   connection?.close();
 });
 window.addEventListener("resize", scheduleResize);

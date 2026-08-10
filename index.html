@@ -26,6 +26,14 @@
 
       <section class="editor-frame" id="editor-frame" aria-label="Neovim editor">
         <canvas id="nvim-grid" data-testid="nvim-grid" aria-hidden="true"></canvas>
+        <canvas
+          id="nvim-scroll-layer"
+          data-testid="nvim-scroll-layer"
+          data-scroll-state="idle"
+          aria-hidden="true"
+          hidden
+        ></canvas>
+        <canvas id="nvim-cursor-layer" data-testid="nvim-cursor-layer" aria-hidden="true"></canvas>
         <textarea
           id="nvim-input"
           data-testid="nvim-input"

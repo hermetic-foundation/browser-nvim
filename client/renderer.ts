@@ -51,6 +51,8 @@ export function clampGridDimensions(columns: number, rows: number): GridDimensio
 export class CanvasGridRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
+  private readonly cursorCanvas: HTMLCanvasElement | null;
+  private readonly cursorContext: CanvasRenderingContext2D | null;
   private cellWidth: number;
   private viewportWidth = 1;
   private viewportHeight = 1;
@@ -59,13 +61,19 @@ export class CanvasGridRenderer {
   private rows = MIN_GRID_ROWS;
   private focused = true;
 
-  public constructor(canvas: HTMLCanvasElement) {
+  public constructor(canvas: HTMLCanvasElement, cursorCanvas: HTMLCanvasElement | null = null) {
     const context = canvas.getContext("2d", { alpha: false });
     if (context === null) {
       throw new Error("Canvas 2D rendering is unavailable");
     }
+    const cursorContext = cursorCanvas?.getContext("2d") ?? null;
+    if (cursorCanvas !== null && cursorContext === null) {
+      throw new Error("Canvas 2D cursor rendering is unavailable");
+    }
     this.canvas = canvas;
     this.context = context;
+    this.cursorCanvas = cursorCanvas;
+    this.cursorContext = cursorContext;
     context.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
     this.cellWidth = Math.max(1, context.measureText("M").width);
   }
@@ -99,8 +107,19 @@ export class CanvasGridRenderer {
       this.canvas.width = backingWidth;
       this.canvas.height = backingHeight;
     }
+    if (
+      this.cursorCanvas !== null &&
+      (this.cursorCanvas.width !== backingWidth || this.cursorCanvas.height !== backingHeight)
+    ) {
+      this.cursorCanvas.width = backingWidth;
+      this.cursorCanvas.height = backingHeight;
+    }
     this.context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
     this.context.textBaseline = "top";
+    if (this.cursorContext !== null) {
+      this.cursorContext.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
+      this.cursorContext.textBaseline = "top";
+    }
     return dimensions;
   }
 
@@ -145,7 +164,7 @@ export class CanvasGridRenderer {
         for (let column = 0; column < row.cells.length; column += 1) {
           const cell = row.cells[column];
           if (cell !== undefined) {
-            this.drawCellBackground(state, cell, rowIndex, column, defaultBackground);
+            this.drawCellBackground(context, state, cell, rowIndex, column, defaultBackground);
           }
         }
       }
@@ -157,17 +176,21 @@ export class CanvasGridRenderer {
         for (let column = 0; column < row.cells.length; column += 1) {
           const cell = row.cells[column];
           if (cell !== undefined) {
-            this.drawCellContent(state, cell, rowIndex, column, defaultForeground);
+            this.drawCellContent(context, state, cell, rowIndex, column, defaultForeground);
           }
         }
       }
-      this.drawCursor(state, snapshot, defaultForeground, defaultBackground);
+      if (this.cursorContext === null) {
+        this.drawCursor(context, state, snapshot, defaultForeground, defaultBackground);
+      }
     }
     context.restore();
+    this.renderCursorLayer(state, snapshot, defaultForeground, defaultBackground);
     return snapshot;
   }
 
   private drawCellBackground(
+    context: CanvasRenderingContext2D,
     state: NvimGridState,
     cell: GridCell,
     row: number,
@@ -180,11 +203,12 @@ export class CanvasGridRenderer {
     const x = column * this.cellWidth;
     const y = row * LINE_HEIGHT;
 
-    this.context.fillStyle = colorToCss(background, defaultBackground);
-    this.context.fillRect(x, y, this.cellWidth + 0.5, LINE_HEIGHT);
+    context.fillStyle = colorToCss(background, defaultBackground);
+    context.fillRect(x, y, this.cellWidth + 0.5, LINE_HEIGHT);
   }
 
   private drawCellContent(
+    context: CanvasRenderingContext2D,
     state: NvimGridState,
     cell: GridCell,
     row: number,
@@ -197,20 +221,33 @@ export class CanvasGridRenderer {
     const y = row * LINE_HEIGHT;
 
     if (!cell.continuation && cell.text.length > 0 && cell.text !== " ") {
-      this.drawGlyph(cell.text, x, y, foreground, highlight);
+      this.drawGlyph(context, cell.text, x, y, foreground, highlight);
     }
-    this.drawDecorations(x, y, highlight, foreground);
+    this.drawDecorations(context, x, y, highlight, foreground);
   }
 
-  private drawGlyph(text: string, x: number, y: number, foreground: number, highlight: ResolvedHighlight): void {
+  private drawGlyph(
+    context: CanvasRenderingContext2D,
+    text: string,
+    x: number,
+    y: number,
+    foreground: number,
+    highlight: ResolvedHighlight,
+  ): void {
     const style = highlight.italic ? "italic" : "normal";
     const weight = highlight.bold ? "700" : "400";
-    this.context.font = `${style} ${weight} ${FONT_SIZE}px ${FONT_FAMILY}`;
-    this.context.fillStyle = colorToCss(foreground, FALLBACK_FOREGROUND);
-    this.context.fillText(text, x, y + Math.max(0, (LINE_HEIGHT - FONT_SIZE) / 2));
+    context.font = `${style} ${weight} ${FONT_SIZE}px ${FONT_FAMILY}`;
+    context.fillStyle = colorToCss(foreground, FALLBACK_FOREGROUND);
+    context.fillText(text, x, y + Math.max(0, (LINE_HEIGHT - FONT_SIZE) / 2));
   }
 
-  private drawDecorations(x: number, y: number, highlight: ResolvedHighlight, foreground: number): void {
+  private drawDecorations(
+    context: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    highlight: ResolvedHighlight,
+    foreground: number,
+  ): void {
     if (
       !highlight.underline &&
       !highlight.undercurl &&
@@ -222,14 +259,13 @@ export class CanvasGridRenderer {
       return;
     }
 
-    const context = this.context;
     const color = highlight.special ?? foreground;
     context.save();
     context.strokeStyle = colorToCss(color, foreground);
     context.lineWidth = 1;
 
     if (highlight.strikethrough) {
-      this.drawLine(x, y + Math.round(LINE_HEIGHT * 0.52));
+      this.drawLine(context, x, y + Math.round(LINE_HEIGHT * 0.52));
     }
 
     const underlineY = y + LINE_HEIGHT - 2;
@@ -251,23 +287,24 @@ export class CanvasGridRenderer {
         context.setLineDash([3, 2]);
       }
       if (highlight.underline || highlight.underdouble || highlight.underdotted || highlight.underdashed) {
-        this.drawLine(x, underlineY);
+        this.drawLine(context, x, underlineY);
       }
       if (highlight.underdouble) {
-        this.drawLine(x, underlineY - 2);
+        this.drawLine(context, x, underlineY - 2);
       }
     }
     context.restore();
   }
 
-  private drawLine(x: number, y: number): void {
-    this.context.beginPath();
-    this.context.moveTo(x, y + 0.5);
-    this.context.lineTo(x + this.cellWidth, y + 0.5);
-    this.context.stroke();
+  private drawLine(context: CanvasRenderingContext2D, x: number, y: number): void {
+    context.beginPath();
+    context.moveTo(x, y + 0.5);
+    context.lineTo(x + this.cellWidth, y + 0.5);
+    context.stroke();
   }
 
   private drawCursor(
+    context: CanvasRenderingContext2D,
     state: NvimGridState,
     snapshot: NvimUiSnapshot,
     defaultForeground: number,
@@ -299,18 +336,51 @@ export class CanvasGridRenderer {
     const x = cursor.column * this.cellWidth;
     const y = cursor.row * LINE_HEIGHT;
 
-    this.context.fillStyle = colorToCss(cursorColor, defaultForeground);
+    context.fillStyle = colorToCss(cursorColor, defaultForeground);
     if (shape === "vertical") {
-      this.context.fillRect(x, y, Math.max(1, (this.cellWidth * percentage) / 100), LINE_HEIGHT);
+      context.fillRect(x, y, Math.max(1, (this.cellWidth * percentage) / 100), LINE_HEIGHT);
     } else if (shape === "horizontal") {
       const height = Math.max(1, (LINE_HEIGHT * percentage) / 100);
-      this.context.fillRect(x, y + LINE_HEIGHT - height, this.cellWidth, height);
+      context.fillRect(x, y + LINE_HEIGHT - height, this.cellWidth, height);
     } else {
-      this.context.fillRect(x, y, this.cellWidth, LINE_HEIGHT);
+      context.fillRect(x, y, this.cellWidth, LINE_HEIGHT);
       if (!cell.continuation && cell.text.trim().length > 0) {
         const inverseForeground = cursorHighlight?.foreground ?? cellBackground;
-        this.drawGlyph(cell.text, x, y, inverseForeground, cellHighlight);
+        this.drawGlyph(context, cell.text, x, y, inverseForeground, cellHighlight);
       }
     }
+  }
+
+  private renderCursorLayer(
+    state: NvimGridState,
+    snapshot: NvimUiSnapshot,
+    defaultForeground: number,
+    defaultBackground: number,
+  ): void {
+    const context = this.cursorContext;
+    const canvas = this.cursorCanvas;
+    if (context === null || canvas === null) {
+      return;
+    }
+
+    context.save();
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.restore();
+    context.save();
+    context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
+    const grid = snapshot.primaryGrid;
+    if (grid !== null) {
+      context.beginPath();
+      context.rect(
+        0,
+        0,
+        Math.min(this.viewportWidth, grid.width * this.cellWidth),
+        Math.min(this.viewportHeight, grid.height * LINE_HEIGHT),
+      );
+      context.clip();
+      this.drawCursor(context, state, snapshot, defaultForeground, defaultBackground);
+    }
+    context.restore();
   }
 }

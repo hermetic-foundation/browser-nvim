@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+
+import type { RendererMetrics } from "./renderer";
+import {
+  advanceCriticalSpring,
+  CanvasScrollAnimator,
+  RedrawScrollTracker,
+  scrollDrawGeometry,
+  type GridScrollRegion,
+} from "./scroll";
+
+const METRICS: RendererMetrics = {
+  columns: 10,
+  rows: 5,
+  cellWidth: 7.5,
+  lineHeight: 20,
+  pixelRatio: 2,
+  viewportWidth: 75,
+  viewportHeight: 100,
+};
+
+const SCROLL: GridScrollRegion = {
+  grid: 1,
+  top: 1,
+  bottom: 4,
+  left: 2,
+  right: 8,
+  rowDelta: 1,
+};
+
+describe("redraw scroll tracking", () => {
+  it("exposes a scroll only after a later flush", () => {
+    const tracker = new RedrawScrollTracker();
+
+    expect(tracker.observe([["grid_scroll", [1, 0, 5, 0, 10, 1, 0]]])).toEqual({
+      flushed: false,
+      scroll: null,
+      cancelAnimation: false,
+    });
+    expect(tracker.observe([["grid_line", [1, 4, 0, [["new"]], false]], ["flush", []]])).toEqual({
+      flushed: true,
+      scroll: { grid: 1, top: 0, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      cancelAnimation: false,
+    });
+  });
+
+  it("coalesces compatible grouped scrolls and preserves their sign", () => {
+    const tracker = new RedrawScrollTracker();
+
+    expect(
+      tracker.observe([
+        ["grid_scroll", [1, 0, 8, 0, 10, 1, 0], [1, 0, 8, 0, 10, 2, 0]],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: { grid: 1, top: 0, bottom: 8, left: 0, right: 10, rowDelta: 3 },
+      cancelAnimation: false,
+    });
+
+    expect(tracker.observe([["grid_scroll", [1, 0, 8, 0, 10, -2, 0]], ["flush", []]])).toMatchObject({
+      scroll: { rowDelta: -2 },
+      cancelAnimation: false,
+    });
+  });
+
+  it("cancels for incompatible, horizontal, large, and structural redraws", () => {
+    const decisions = [
+      [
+        ["grid_scroll", [1, 0, 5, 0, 10, 1, 0], [1, 1, 5, 0, 10, 1, 0]],
+        ["flush", []],
+      ],
+      [["grid_scroll", [1, 0, 5, 0, 10, 1, 1]], ["flush", []]],
+      [["grid_scroll", [1, 0, 5, 0, 10, 5, 0]], ["flush", []]],
+      [["grid_resize", [1, 10, 5]], ["flush", []]],
+      [["grid_clear", [1]], ["flush", []]],
+      [["grid_destroy", [1]], ["flush", []]],
+      [["grid_line", [1, 0, 0, [["changed"]], false]], ["flush", []]],
+      [["grid_cursor_goto", [1, 2, 3]], ["flush", []]],
+    ] as const;
+
+    for (const events of decisions) {
+      expect(new RedrawScrollTracker().observe(events)).toEqual({
+        flushed: true,
+        scroll: null,
+        cancelAnimation: true,
+      });
+    }
+  });
+
+  it("ignores scrolls and structural events for secondary grids", () => {
+    expect(
+      new RedrawScrollTracker().observe([
+        ["grid_resize", [2, 10, 5]],
+        ["grid_scroll", [2, 0, 5, 0, 10, 1, 0]],
+        ["flush", []],
+      ]),
+    ).toEqual({ flushed: true, scroll: null, cancelAnimation: false });
+  });
+});
+
+describe("smooth scroll math", () => {
+  it("uses a critically damped spring and converges without overshoot from rest", () => {
+    let state = { position: 0, velocity: 0 };
+    const positions: number[] = [];
+    for (let frame = 0; frame < 90; frame += 1) {
+      state = advanceCriticalSpring(state, -4, 1 / 60);
+      positions.push(state.position);
+    }
+
+    expect(positions[0]).toBeLessThan(0);
+    expect(positions.every((position) => position >= -4 && position <= 0)).toBe(true);
+    expect(positions.every((position, index) => index === 0 || position <= (positions[index - 1] ?? 0))).toBe(true);
+    expect(state.position).toBeCloseTo(-4, 5);
+    expect(state.velocity).toBeCloseTo(0, 4);
+  });
+
+  it("preserves velocity while retargeting and supports immediate motion disablement", () => {
+    const moving = advanceCriticalSpring({ position: 0, velocity: -8 }, -2, 1 / 60);
+    const reversed = advanceCriticalSpring({ position: 0, velocity: moving.velocity }, 2, 1 / 60);
+
+    expect(moving.velocity).toBeLessThan(0);
+    expect(reversed.position).toBeLessThan(0);
+    expect(advanceCriticalSpring(moving, 3, 1, 0)).toEqual({ position: 3, velocity: 0 });
+  });
+
+  it("clips end-exclusive regions and rounds movement to physical pixels", () => {
+    expect(scrollDrawGeometry(SCROLL, METRICS, -0.333)).toEqual({
+      clipX: 30,
+      clipY: 40,
+      clipWidth: 90,
+      clipHeight: 120,
+      translationY: -13,
+    });
+  });
+});
+
+type CanvasOperation =
+  | { readonly kind: "clear" }
+  | { readonly kind: "draw"; readonly y: number }
+  | { readonly kind: "rect"; readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+
+class FakeCanvas {
+  public width = 0;
+  public height = 0;
+  public hidden = false;
+  public readonly dataset: Record<string, string> = {};
+  public readonly style = { transform: "" };
+  public readonly operations: CanvasOperation[] = [];
+  public readonly ownerDocument = {
+    createElement: (): FakeCanvas => new FakeCanvas(),
+  };
+
+  public getContext(): CanvasRenderingContext2D {
+    const operations = this.operations;
+    return {
+      beginPath(): void {},
+      clearRect(): void {
+        operations.push({ kind: "clear" });
+      },
+      clip(): void {},
+      drawImage(_image: CanvasImageSource, _x: number, y: number): void {
+        operations.push({ kind: "draw", y });
+      },
+      rect(x: number, y: number, width: number, height: number): void {
+        operations.push({ kind: "rect", x, y, width, height });
+      },
+      restore(): void {},
+      save(): void {},
+      setTransform(): void {},
+    } as unknown as CanvasRenderingContext2D;
+  }
+}
+
+class FakeAnimationDriver {
+  public nowValue = 0;
+  private nextHandle = 1;
+  private readonly callbacks = new Map<number, FrameRequestCallback>();
+
+  public readonly now = (): number => this.nowValue;
+
+  public readonly requestFrame = (callback: FrameRequestCallback): number => {
+    const handle = this.nextHandle;
+    this.nextHandle += 1;
+    this.callbacks.set(handle, callback);
+    return handle;
+  };
+
+  public readonly cancelFrame = (handle: number): void => {
+    this.callbacks.delete(handle);
+  };
+
+  public runNext(timestamp: number): void {
+    this.nowValue = timestamp;
+    const entry = this.callbacks.entries().next().value as [number, FrameRequestCallback] | undefined;
+    if (entry === undefined) {
+      return;
+    }
+    this.callbacks.delete(entry[0]);
+    entry[1](timestamp);
+  }
+}
+
+describe("canvas scroll animation", () => {
+  it("animates the captured region, rebases interruptions, and settles on the final canvas", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const cursor = new FakeCanvas();
+    const driver = new FakeAnimationDriver();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      cursor as unknown as HTMLCanvasElement,
+      driver,
+    );
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    expect(overlay.hidden).toBe(false);
+    expect(overlay.dataset.scrollState).toBe("animating");
+    expect(overlay.dataset.scrollAnimationCount).toBe("1");
+    expect(overlay.dataset.scrollCursorOffset).toBe("1.0000");
+    expect(cursor.style.transform).toBe("translateY(20px)");
+    expect(overlay.operations).toContainEqual({ kind: "rect", x: 30, y: 40, width: 90, height: 120 });
+
+    driver.runNext(100);
+    const firstOffset = Number(overlay.dataset.scrollOffset);
+    expect(firstOffset).toBeLessThan(0);
+    expect(firstOffset).toBeGreaterThan(-1);
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS, { grid: 1, row: 1, column: 0 });
+    expect(overlay.dataset.scrollAnimationCount).toBe("2");
+    expect(Number(overlay.dataset.scrollCursorOffset)).toBeGreaterThan(1);
+    driver.runNext(200);
+    expect(Number(overlay.dataset.scrollOffset)).toBeLessThan(firstOffset);
+
+    for (let timestamp = 216; timestamp <= 1_500; timestamp += 16) {
+      driver.runNext(timestamp);
+    }
+    const lastAnimatedDraw = overlay.operations.findLast((operation) => operation.kind === "draw");
+    expect(lastAnimatedDraw?.kind).toBe("draw");
+    expect(Math.abs((lastAnimatedDraw?.kind === "draw" ? lastAnimatedDraw.y : 0) - (-2 - firstOffset) * 40)).toBeLessThan(
+      1,
+    );
+    expect(overlay.hidden).toBe(true);
+    expect(overlay.dataset.scrollState).toBe("idle");
+    expect(cursor.style.transform).toBe("");
+    expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
+  });
+
+  it("snaps immediately for reduced motion", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      null,
+      new FakeAnimationDriver(),
+    );
+    animator.resize();
+    animator.commit(METRICS);
+    animator.setReducedMotion(true);
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(false);
+    animator.commit(METRICS);
+    expect(overlay.dataset.reducedMotion).toBe("true");
+    expect(overlay.hidden).toBe(true);
+    expect(overlay.dataset.scrollAnimationCount).toBe("0");
+  });
+});

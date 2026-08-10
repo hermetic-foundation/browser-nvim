@@ -21,8 +21,7 @@ type DrawOperation =
       readonly y: number;
     };
 
-function recordingRenderer(): { readonly operations: DrawOperation[]; readonly renderer: CanvasGridRenderer } {
-  const operations: DrawOperation[] = [];
+function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
   const context = {
     fillStyle: "#000000",
     font: "",
@@ -30,6 +29,7 @@ function recordingRenderer(): { readonly operations: DrawOperation[]; readonly r
     strokeStyle: "#000000",
     textBaseline: "alphabetic",
     beginPath(): void {},
+    clearRect(): void {},
     clip(): void {},
     fillRect(x: number, y: number, width: number, height: number): void {
       operations.push({ kind: "fillRect", fillStyle: String(context.fillStyle), x, y, width, height });
@@ -55,9 +55,23 @@ function recordingRenderer(): { readonly operations: DrawOperation[]; readonly r
     getContext: () => context,
   } as unknown as HTMLCanvasElement;
 
+  return canvas;
+}
+
+function recordingRenderer(separateCursor = false): {
+  readonly cursorOperations: DrawOperation[];
+  readonly operations: DrawOperation[];
+  readonly renderer: CanvasGridRenderer;
+} {
+  const operations: DrawOperation[] = [];
+  const cursorOperations: DrawOperation[] = [];
+  const canvas = recordingCanvas(operations);
+  const cursorCanvas = separateCursor ? recordingCanvas(cursorOperations) : null;
+
   return {
+    cursorOperations,
     operations,
-    renderer: new CanvasGridRenderer(canvas),
+    renderer: new CanvasGridRenderer(canvas, cursorCanvas),
   };
 }
 
@@ -132,5 +146,25 @@ describe("canvas renderer helpers", () => {
     const cursorGlyph = operations.findLast((operation) => operation.kind === "fillText");
     expect(cursorFill).toMatchObject({ kind: "fillRect", fillStyle: "#112233" });
     expect(cursorGlyph).toMatchObject({ kind: "fillText", fillStyle: "#445566", text: "A" });
+  });
+
+  it("keeps the authoritative cursor on a separate foreground layer", () => {
+    const { cursorOperations, operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xddeeff, 0x010203, 0xddeeff, 0, 0]],
+      ["grid_resize", [1, 1, 1]],
+      ["grid_line", [1, 0, 0, [["A", 0]], false]],
+      ["grid_cursor_goto", [1, 0, 0]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(10, 20, 2);
+    operations.length = 0;
+    cursorOperations.length = 0;
+
+    renderer.render(state);
+
+    expect(operations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
+    expect(cursorOperations.filter((operation) => operation.kind === "fillRect")).toHaveLength(1);
+    expect(cursorOperations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
   });
 });
