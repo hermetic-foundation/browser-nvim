@@ -35,11 +35,13 @@ describe("redraw scroll tracking", () => {
     expect(tracker.observe([["grid_scroll", [1, 0, 5, 0, 10, 1, 0]]])).toEqual({
       flushed: false,
       scroll: null,
+      damage: [],
       cancelAnimation: false,
     });
     expect(tracker.observe([["grid_line", [1, 4, 0, [["new"]], false]], ["flush", []]])).toEqual({
       flushed: true,
       scroll: { grid: 1, top: 0, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      damage: [],
       cancelAnimation: false,
     });
   });
@@ -55,6 +57,7 @@ describe("redraw scroll tracking", () => {
     ).toEqual({
       flushed: true,
       scroll: { grid: 1, top: 0, bottom: 8, left: 0, right: 10, rowDelta: 3 },
+      damage: [],
       cancelAnimation: false,
     });
 
@@ -75,17 +78,32 @@ describe("redraw scroll tracking", () => {
       [["grid_resize", [1, 10, 5]], ["flush", []]],
       [["grid_clear", [1]], ["flush", []]],
       [["grid_destroy", [1]], ["flush", []]],
-      [["grid_line", [1, 0, 0, [["changed"]], false]], ["flush", []]],
-      [["grid_cursor_goto", [1, 2, 3]], ["flush", []]],
+      [["grid_line", [1, -1, 0, [["changed"]], false]], ["flush", []]],
     ] as const;
 
     for (const events of decisions) {
       expect(new RedrawScrollTracker().observe(events)).toEqual({
         flushed: true,
         scroll: null,
+        damage: [],
         cancelAnimation: true,
       });
     }
+  });
+
+  it("reports standalone grid damage without treating cursor redraws as structural changes", () => {
+    expect(
+      new RedrawScrollTracker().observe([
+        ["grid_line", [1, 4, 2, [["x", 7, 3], ["y"]], false]],
+        ["grid_cursor_goto", [1, 2, 3]],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: null,
+      damage: [{ grid: 1, top: 4, bottom: 5, left: 2, right: 6 }],
+      cancelAnimation: false,
+    });
   });
 
   it("ignores scrolls and structural events for secondary grids", () => {
@@ -95,7 +113,7 @@ describe("redraw scroll tracking", () => {
         ["grid_scroll", [2, 0, 5, 0, 10, 1, 0]],
         ["flush", []],
       ]),
-    ).toEqual({ flushed: true, scroll: null, cancelAnimation: false });
+    ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: false });
   });
 });
 
@@ -137,7 +155,17 @@ describe("smooth scroll math", () => {
 
 type CanvasOperation =
   | { readonly kind: "clear" }
-  | { readonly kind: "draw"; readonly y: number }
+  | {
+      readonly kind: "draw";
+      readonly sourceX: number;
+      readonly sourceY: number;
+      readonly sourceWidth: number;
+      readonly sourceHeight: number;
+      readonly destinationX: number;
+      readonly destinationY: number;
+      readonly destinationWidth: number;
+      readonly destinationHeight: number;
+    }
   | { readonly kind: "rect"; readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 
 class FakeCanvas {
@@ -159,8 +187,23 @@ class FakeCanvas {
         operations.push({ kind: "clear" });
       },
       clip(): void {},
-      drawImage(_image: CanvasImageSource, _x: number, y: number): void {
-        operations.push({ kind: "draw", y });
+      drawImage(_image: CanvasImageSource, ...values: number[]): void {
+        if (values.length !== 8) {
+          return;
+        }
+        const [sourceX, sourceY, sourceWidth, sourceHeight, destinationX, destinationY, destinationWidth, destinationHeight] =
+          values as [number, number, number, number, number, number, number, number];
+        operations.push({
+          kind: "draw",
+          sourceX,
+          sourceY,
+          sourceWidth,
+          sourceHeight,
+          destinationX,
+          destinationY,
+          destinationWidth,
+          destinationHeight,
+        });
       },
       rect(x: number, y: number, width: number, height: number): void {
         operations.push({ kind: "rect", x, y, width, height });
@@ -226,6 +269,30 @@ describe("canvas scroll animation", () => {
     expect(overlay.dataset.scrollCursorOffset).toBe("1.0000");
     expect(cursor.style.transform).toBe("translateY(20px)");
     expect(overlay.operations).toContainEqual({ kind: "rect", x: 30, y: 40, width: 90, height: 120 });
+    expect(overlay.operations.filter((operation) => operation.kind === "draw")).toEqual([
+      {
+        kind: "draw",
+        sourceX: 30,
+        sourceY: 40,
+        sourceWidth: 90,
+        sourceHeight: 120,
+        destinationX: 30,
+        destinationY: 40,
+        destinationWidth: 90,
+        destinationHeight: 120,
+      },
+      {
+        kind: "draw",
+        sourceX: 30,
+        sourceY: 40,
+        sourceWidth: 90,
+        sourceHeight: 120,
+        destinationX: 30,
+        destinationY: 80,
+        destinationWidth: 90,
+        destinationHeight: 120,
+      },
+    ]);
 
     driver.runNext(100);
     const firstOffset = Number(overlay.dataset.scrollOffset);
@@ -242,15 +309,51 @@ describe("canvas scroll animation", () => {
     for (let timestamp = 216; timestamp <= 1_500; timestamp += 16) {
       driver.runNext(timestamp);
     }
-    const lastAnimatedDraw = overlay.operations.findLast((operation) => operation.kind === "draw");
-    expect(lastAnimatedDraw?.kind).toBe("draw");
-    expect(Math.abs((lastAnimatedDraw?.kind === "draw" ? lastAnimatedDraw.y : 0) - (-2 - firstOffset) * 40)).toBeLessThan(
-      1,
-    );
+    const finalDraws = overlay.operations.filter((operation) => operation.kind === "draw").slice(-2);
+    const outgoing = finalDraws[0];
+    const incoming = finalDraws[1];
+    expect(outgoing?.kind).toBe("draw");
+    expect(incoming?.kind).toBe("draw");
+    expect(
+      Math.abs(
+        (outgoing?.kind === "draw" ? outgoing.destinationY - 40 : 0) - (-2 - firstOffset) * 40,
+      ),
+    ).toBeLessThan(1);
+    expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBeCloseTo(40, 0);
     expect(overlay.hidden).toBe(true);
     expect(overlay.dataset.scrollState).toBe("idle");
     expect(cursor.style.transform).toBe("");
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
+  });
+
+  it("keeps unrelated redraws moving while cancelling intersecting damage and cursor moves", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const cursor = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      cursor as unknown as HTMLCanvasElement,
+      new FakeAnimationDriver(),
+    );
+    animator.resize();
+    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+
+    animator.invalidate([{ grid: 1, top: 4, bottom: 5, left: 0, right: 10 }]);
+    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    expect(overlay.dataset.scrollState).toBe("animating");
+
+    animator.invalidate([{ grid: 1, top: 2, bottom: 3, left: 0, right: 10 }]);
+    expect(overlay.dataset.scrollState).toBe("idle");
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    animator.commit(METRICS, { grid: 1, row: 2, column: 1 });
+    expect(overlay.dataset.scrollState).toBe("idle");
   });
 
   it("snaps immediately for reduced motion", () => {

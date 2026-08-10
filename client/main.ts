@@ -364,6 +364,8 @@ async function start(): Promise<void> {
             renderPendingState();
           }
           scrollAnimator.prepare(scrollDecision.scroll, renderer.metrics);
+        } else if (scrollDecision.damage.length > 0) {
+          scrollAnimator.invalidate(scrollDecision.damage);
         }
         gridState.applyRedraw(events);
       }

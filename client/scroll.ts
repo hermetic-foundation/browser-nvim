@@ -16,9 +16,18 @@ export interface GridScrollRegion {
   readonly rowDelta: number;
 }
 
+export interface GridDamageRegion {
+  readonly grid: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
 export interface ScrollRedrawDecision {
   readonly flushed: boolean;
   readonly scroll: GridScrollRegion | null;
+  readonly damage: readonly GridDamageRegion[];
   readonly cancelAnimation: boolean;
 }
 
@@ -38,7 +47,7 @@ export interface ScrollDrawGeometry {
 interface MutableScrollEffect {
   scroll: GridScrollRegion | null;
   invalid: boolean;
-  primaryVisualChange: boolean;
+  damage: GridDamageRegion[];
 }
 
 interface PendingAnimation {
@@ -49,8 +58,9 @@ interface PendingAnimation {
 }
 
 interface ActiveAnimation extends PendingAnimation {
+  readonly destination: HTMLCanvasElement;
   readonly animateCursor: boolean;
-  readonly cursorFinalRow: number | null;
+  readonly cursorFinal: GridCursor | null;
   position: number;
   velocity: number;
   cursorOffset: number;
@@ -71,7 +81,7 @@ const DEFAULT_DRIVER: AnimationDriver = {
 };
 
 function emptyEffect(): MutableScrollEffect {
-  return { scroll: null, invalid: false, primaryVisualChange: false };
+  return { scroll: null, invalid: false, damage: [] };
 }
 
 function isInteger(value: unknown): value is number {
@@ -139,6 +149,36 @@ function parsePrimaryScroll(parameters: readonly unknown[]): GridScrollRegion | 
   return { grid, top, bottom, left, right, rowDelta };
 }
 
+function parsePrimaryDamage(parameters: readonly unknown[]): GridDamageRegion | "invalid" | null {
+  const [grid, row, column, cells] = parameters;
+  if (grid !== PRIMARY_GRID_ID) {
+    return null;
+  }
+  if (!isInteger(row) || !isInteger(column) || row < 0 || column < 0 || !Array.isArray(cells)) {
+    return "invalid";
+  }
+
+  let width = 0;
+  for (const rawCell of cells) {
+    if (!Array.isArray(rawCell) || typeof rawCell[0] !== "string") {
+      return "invalid";
+    }
+    const rawRepeat = rawCell[2];
+    const repeat = isInteger(rawRepeat) && rawRepeat > 0 ? rawRepeat : 1;
+    width += repeat;
+  }
+  if (width === 0) {
+    return null;
+  }
+  return {
+    grid,
+    top: row,
+    bottom: row + 1,
+    left: column,
+    right: column + width,
+  };
+}
+
 /** Collects redraw effects until Neovim makes them visible with `flush`. */
 export class RedrawScrollTracker {
   private pending = emptyEffect();
@@ -166,8 +206,8 @@ export class RedrawScrollTracker {
             committed.scroll = null;
           } else if (this.pending.scroll !== null) {
             mergeScroll(committed, this.pending.scroll);
-          } else if (this.pending.primaryVisualChange) {
-            committed.invalid = true;
+          } else {
+            committed.damage.push(...this.pending.damage);
           }
           this.pending = emptyEffect();
           continue;
@@ -193,11 +233,14 @@ export class RedrawScrollTracker {
           continue;
         }
 
-        if (
-          (eventName === "grid_line" || eventName === "grid_cursor_goto") &&
-          parameters[0] === PRIMARY_GRID_ID
-        ) {
-          this.pending.primaryVisualChange = true;
+        if (eventName === "grid_line") {
+          const damage = parsePrimaryDamage(parameters);
+          if (damage === "invalid") {
+            this.pending.invalid = true;
+            this.pending.scroll = null;
+          } else if (damage !== null) {
+            this.pending.damage.push(damage);
+          }
         }
       }
     }
@@ -205,6 +248,7 @@ export class RedrawScrollTracker {
     return {
       flushed,
       scroll: committed.invalid ? null : committed.scroll,
+      damage: committed.invalid || committed.scroll !== null ? [] : committed.damage,
       cancelAnimation: committed.invalid,
     };
   }
@@ -295,6 +339,8 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.hidden = true;
     this.overlayCanvas.dataset.scrollState = "idle";
     this.overlayCanvas.dataset.scrollOffset = "0";
+    this.overlayCanvas.dataset.scrollTranslationY = "0";
+    this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollFrameCount = "0";
@@ -318,6 +364,24 @@ export class CanvasScrollAnimator {
     this.reducedMotion = reduced;
     this.overlayCanvas.dataset.reducedMotion = String(reduced);
     if (reduced) {
+      this.cancel();
+    }
+  }
+
+  /** Cancels only when an ordinary redraw overlaps the animated viewport. */
+  public invalidate(damage: readonly GridDamageRegion[]): void {
+    const animation = this.pending ?? this.active;
+    if (
+      animation !== null &&
+      damage.some(
+        (region) =>
+          region.grid === animation.scroll.grid &&
+          region.top < animation.scroll.bottom &&
+          region.bottom > animation.scroll.top &&
+          region.left < animation.scroll.right &&
+          region.right > animation.scroll.left,
+      )
+    ) {
       this.cancel();
     }
   }
@@ -391,6 +455,9 @@ export class CanvasScrollAnimator {
     this.hasRenderedFrame = true;
 
     if (pending === null) {
+      if (this.active !== null && !this.sameCursor(this.active.cursorFinal, this.primaryCursor(cursor))) {
+        this.stopActive(true);
+      }
       return;
     }
     if (!canAnimate) {
@@ -399,15 +466,14 @@ export class CanvasScrollAnimator {
     }
 
     const animationCount = Number(this.overlayCanvas.dataset.scrollAnimationCount ?? "0") + 1;
-    const cursorFinalRow = this.primaryCursorRow(cursor);
+    const cursorFinal = this.primaryCursor(cursor);
     const animateCursor =
-      cursorFinalRow !== null &&
-      cursorFinalRow >= pending.scroll.top &&
-      cursorFinalRow < pending.scroll.bottom;
+      cursorFinal !== null && cursorFinal.row >= pending.scroll.top && cursorFinal.row < pending.scroll.bottom;
     this.active = {
       ...pending,
+      destination: this.captureBase(),
       animateCursor,
-      cursorFinalRow,
+      cursorFinal,
       position: 0,
       velocity: pending.velocity,
       cursorOffset: animateCursor ? -pending.target : 0,
@@ -433,6 +499,18 @@ export class CanvasScrollAnimator {
   }
 
   private captureComposite(): HTMLCanvasElement {
+    const source = this.captureBase();
+    const context = source.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D scroll capture is unavailable");
+    }
+    if (!this.overlayCanvas.hidden) {
+      context.drawImage(this.overlayCanvas, 0, 0);
+    }
+    return source;
+  }
+
+  private captureBase(): HTMLCanvasElement {
     const source = this.overlayCanvas.ownerDocument.createElement("canvas");
     source.width = this.baseCanvas.width;
     source.height = this.baseCanvas.height;
@@ -441,9 +519,6 @@ export class CanvasScrollAnimator {
       throw new Error("Canvas 2D scroll capture is unavailable");
     }
     context.drawImage(this.baseCanvas, 0, 0);
-    if (!this.overlayCanvas.hidden) {
-      context.drawImage(this.overlayCanvas, 0, 0);
-    }
     return source;
   }
 
@@ -478,6 +553,7 @@ export class CanvasScrollAnimator {
       return;
     }
     const geometry = scrollDrawGeometry(active.scroll, metrics, active.position);
+    const incomingGeometry = scrollDrawGeometry(active.scroll, metrics, active.position - active.target);
     const context = this.context;
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
@@ -485,17 +561,40 @@ export class CanvasScrollAnimator {
     context.beginPath();
     context.rect(geometry.clipX, geometry.clipY, geometry.clipWidth, geometry.clipHeight);
     context.clip();
-    context.drawImage(active.source, 0, geometry.translationY);
+    context.drawImage(
+      active.source,
+      geometry.clipX,
+      geometry.clipY,
+      geometry.clipWidth,
+      geometry.clipHeight,
+      geometry.clipX,
+      geometry.clipY + geometry.translationY,
+      geometry.clipWidth,
+      geometry.clipHeight,
+    );
+    context.drawImage(
+      active.destination,
+      incomingGeometry.clipX,
+      incomingGeometry.clipY,
+      incomingGeometry.clipWidth,
+      incomingGeometry.clipHeight,
+      incomingGeometry.clipX,
+      incomingGeometry.clipY + incomingGeometry.translationY,
+      incomingGeometry.clipWidth,
+      incomingGeometry.clipHeight,
+    );
     context.restore();
-    if (active.animateCursor && active.cursorFinalRow !== null) {
-      const cursorVisualRow = active.cursorFinalRow + active.position - active.target;
+    if (active.animateCursor && active.cursorFinal !== null) {
+      const cursorVisualRow = active.cursorFinal.row + active.position - active.target;
       const clampedCursorRow = Math.max(active.scroll.top, Math.min(active.scroll.bottom - 1, cursorVisualRow));
-      active.cursorOffset = clampedCursorRow - active.cursorFinalRow;
+      active.cursorOffset = clampedCursorRow - active.cursorFinal.row;
     } else {
       active.cursorOffset = 0;
     }
     this.setCursorOffset(active.cursorOffset, metrics);
     this.overlayCanvas.dataset.scrollOffset = active.position.toFixed(4);
+    this.overlayCanvas.dataset.scrollTranslationY = String(geometry.translationY);
+    this.overlayCanvas.dataset.scrollIncomingTranslationY = String(incomingGeometry.translationY);
     this.overlayCanvas.dataset.scrollFrameCount = String(active.frameCount);
     this.overlayCanvas.dataset.scrollCursorOffset = active.cursorOffset.toFixed(4);
   }
@@ -516,6 +615,8 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.hidden = true;
     this.overlayCanvas.dataset.scrollState = "idle";
     this.overlayCanvas.dataset.scrollOffset = "0";
+    this.overlayCanvas.dataset.scrollTranslationY = "0";
+    this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     if (resetVelocity) {
       this.pending = null;
@@ -523,8 +624,19 @@ export class CanvasScrollAnimator {
     }
   }
 
-  private primaryCursorRow(cursor: GridCursor | null): number | null {
-    return cursor?.grid === PRIMARY_GRID_ID ? cursor.row : null;
+  private primaryCursor(cursor: GridCursor | null): GridCursor | null {
+    return cursor?.grid === PRIMARY_GRID_ID ? cursor : null;
+  }
+
+  private sameCursor(left: GridCursor | null, right: GridCursor | null): boolean {
+    return (
+      left === right ||
+      (left !== null &&
+        right !== null &&
+        left.grid === right.grid &&
+        left.row === right.row &&
+        left.column === right.column)
+    );
   }
 
   private setCursorOffset(rows: number, metrics?: RendererMetrics): void {
