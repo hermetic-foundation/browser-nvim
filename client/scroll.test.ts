@@ -225,7 +225,7 @@ describe("redraw scroll tracking", () => {
         ["grid_cursor_goto", [1, 12, 0]],
         [
           "win_viewport",
-          [2, 1000, 3, 26, 14, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 23, 0, 80],
+          [2, 1000, 3, 26, 14, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 23, 0, 80, []],
         ],
         ["flush", []],
       ]),
@@ -235,6 +235,142 @@ describe("redraw scroll tracking", () => {
       damage: [],
       cancelAnimation: false,
     });
+  });
+
+  it("keeps normalized stationary float regions on enriched semantic scrolls", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 80, 24]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        ["grid_cursor_goto", [1, 12, 0]],
+        [
+          "win_viewport",
+          [
+            2,
+            1000,
+            3,
+            26,
+            14,
+            0,
+            200,
+            3,
+            "browser.nvim.viewport-geometry",
+            2,
+            23,
+            0,
+            80,
+            [
+              [8, 11, 40, 70],
+              [3, 5, 0, 80],
+              [8, 11, 40, 70],
+            ],
+          ],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: {
+        grid: 1,
+        top: 2,
+        bottom: 23,
+        left: 0,
+        right: 80,
+        rowDelta: 3,
+        stationaryRegions: [
+          { grid: 1, top: 3, bottom: 5, left: 0, right: 80 },
+          { grid: 1, top: 8, bottom: 11, left: 40, right: 70 },
+        ],
+      },
+      damage: [],
+      cancelAnimation: false,
+    });
+  });
+
+  it("applies stationary float regions to a matching exact grid scroll", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 80, 24]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        ["grid_scroll", [1, 2, 23, 0, 80, 3, 0]],
+        [
+          "win_viewport",
+          [
+            2,
+            1000,
+            3,
+            26,
+            14,
+            0,
+            200,
+            3,
+            "browser.nvim.viewport-geometry",
+            2,
+            23,
+            0,
+            80,
+            [[3, 5, 0, 80]],
+          ],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: {
+        grid: 1,
+        top: 2,
+        bottom: 23,
+        left: 0,
+        right: 80,
+        rowDelta: 3,
+        stationaryRegions: [{ grid: 1, top: 3, bottom: 5, left: 0, right: 80 }],
+      },
+      damage: [],
+      cancelAnimation: false,
+    });
+  });
+
+  it("rejects malformed stationary float regions on enriched semantic scrolls", () => {
+    const invalidRegions = [
+      [[1, 3, 0, 10]],
+      [[3, 24, 0, 10]],
+      [[3, 4, -1, 10]],
+      [[3, 4, 0, 81]],
+      [[3, 3, 0, 10]],
+      [[3, 4, 10, 10]],
+      [[3, 4, 0]],
+      ["rectangle"],
+    ];
+    for (const regions of invalidRegions) {
+      const tracker = new RedrawScrollTracker();
+      tracker.observe([["grid_resize", [1, 80, 24]], ["flush", []]]);
+      expect(
+        tracker.observe([
+          [
+            "win_viewport",
+            [
+              2,
+              1000,
+              3,
+              26,
+              14,
+              0,
+              200,
+              3,
+              "browser.nvim.viewport-geometry",
+              2,
+              23,
+              0,
+              80,
+              regions,
+            ],
+          ],
+          ["flush", []],
+        ]),
+      ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: true });
+    }
   });
 
   it("blocks ambiguous semantic fallback without suppressing an exact grid copy", () => {
@@ -377,7 +513,13 @@ describe("smooth scroll math", () => {
 });
 
 type CanvasOperation =
-  | { readonly kind: "clear" }
+  | {
+      readonly kind: "clear";
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    }
   | {
       readonly kind: "draw";
       readonly sourceX: number;
@@ -408,8 +550,8 @@ class FakeCanvas {
     const drawSources = this.drawSources;
     return {
       beginPath(): void {},
-      clearRect(): void {
-        operations.push({ kind: "clear" });
+      clearRect(x: number, y: number, width: number, height: number): void {
+        operations.push({ kind: "clear", x, y, width, height });
       },
       clip(): void {},
       drawImage(image: CanvasImageSource, ...values: number[]): void {
@@ -471,6 +613,71 @@ class FakeAnimationDriver {
 }
 
 describe("canvas scroll animation", () => {
+  it("masks stationary float regions out of translated captures and the fixed overlay", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    const scroll: GridScrollRegion = {
+      ...SCROLL,
+      stationaryRegions: [
+        { grid: 1, top: 1, bottom: 2, left: 2, right: 8 },
+        { grid: 1, top: 2, bottom: 4, left: 4, right: 6 },
+      ],
+    };
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(animator.prepare(scroll, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    expect(animator.cursorViewportOffsetRows({ grid: 1, row: 1, column: 4 })).toBe(0);
+    expect(animator.cursorViewportOffsetRows({ grid: 1, row: 3, column: 3 })).toBe(1);
+    const animatedSources = overlay.drawSources.slice(-2) as unknown as FakeCanvas[];
+    expect(animatedSources).toHaveLength(2);
+    for (const source of animatedSources) {
+      expect(source.operations.filter((operation) => operation.kind === "clear")).toEqual([
+        { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
+        { kind: "clear", x: 60, y: 80, width: 30, height: 80 },
+      ]);
+    }
+    expect(overlay.operations.filter((operation) => operation.kind === "clear").slice(-3)).toEqual([
+      { kind: "clear", x: 0, y: 0, width: 150, height: 200 },
+      { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
+      { kind: "clear", x: 60, y: 80, width: 30, height: 80 },
+    ]);
+  });
+
+  it("refuses stationary regions that escape their scroll viewport", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(
+      animator.prepare(
+        {
+          ...SCROLL,
+          stationaryRegions: [{ grid: 1, top: 0, bottom: 2, left: 2, right: 8 }],
+        },
+        METRICS,
+      ),
+    ).toBe(false);
+  });
+
   it("animates the captured region, rebases interruptions, and settles on the final canvas", () => {
     const base = new FakeCanvas();
     base.width = 150;

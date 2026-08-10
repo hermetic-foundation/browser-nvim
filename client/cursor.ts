@@ -34,12 +34,21 @@ function samePoint(left: CursorPoint, right: CursorPoint): boolean {
 }
 
 function pointInScrollRegion(point: CursorPoint, scroll: GridScrollRegion): boolean {
-  return (
+  const insideViewport =
     scroll.grid === PRIMARY_GRID_ID &&
     point.row >= scroll.top &&
     point.row < scroll.bottom &&
     point.column >= scroll.left &&
-    point.column < scroll.right
+    point.column < scroll.right;
+  return (
+    insideViewport &&
+    !(scroll.stationaryRegions ?? []).some(
+      (region) =>
+        point.row >= region.top &&
+        point.row < region.bottom &&
+        point.column >= region.left &&
+        point.column < region.right,
+    )
   );
 }
 

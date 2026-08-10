@@ -24,11 +24,19 @@ interface ViewportGeometryTarget {
   readonly window: unknown;
 }
 
+interface ViewportRectangle {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
 interface ViewportGeometry extends ViewportGeometryTarget {
   readonly top: number;
   readonly bottom: number;
   readonly left: number;
   readonly right: number;
+  readonly stationaryRectangles: readonly ViewportRectangle[];
 }
 
 interface ViewportGeometrySnapshot {
@@ -37,6 +45,7 @@ interface ViewportGeometrySnapshot {
 }
 
 interface ViewportGeometryObservation {
+  readonly enrichment: ViewportGeometry | null;
   readonly safeToEnrich: boolean;
   readonly snapshot: ViewportGeometrySnapshot;
 }
@@ -132,14 +141,18 @@ for index, win in ipairs(windows) do
       local bottom = position[1] + vim.api.nvim_win_get_height(win)
       local left = position[2]
       local right = position[2] + vim.api.nvim_win_get_width(win)
-      local blocked = false
+      local stationary_rectangles = {}
       for _, rectangle in ipairs(float_rectangles) do
         if rectangle[1] < bottom and rectangle[2] > top and rectangle[3] < right and rectangle[4] > left then
-          blocked = true
-          break
+          stationary_rectangles[#stationary_rectangles + 1] = {
+            math.max(top, rectangle[1]),
+            math.min(bottom, rectangle[2]),
+            math.max(left, rectangle[3]),
+            math.min(right, rectangle[4]),
+          }
         end
       end
-      results[index] = blocked and { 'blocked' } or { 'ok', top, bottom, left, right }
+      results[index] = { 'ok', top, bottom, left, right, stationary_rectangles }
     end
   end
 end
@@ -271,15 +284,73 @@ function primaryGridDimensionsUpdate(events: readonly unknown[]): GridDimensions
   return update;
 }
 
-function parseViewportGeometry(value: unknown, target: ViewportGeometryTarget): ViewportGeometry | null {
+function compareViewportRectangles(left: ViewportRectangle, right: ViewportRectangle): number {
+  return left.top - right.top || left.bottom - right.bottom || left.left - right.left || left.right - right.right;
+}
+
+function normalizeViewportRectangles(
+  rectangles: readonly ViewportRectangle[],
+): readonly ViewportRectangle[] {
+  const unique = new Map<string, ViewportRectangle>();
+  for (const rectangle of rectangles) {
+    unique.set(
+      `${String(rectangle.top)}:${String(rectangle.bottom)}:${String(rectangle.left)}:${String(rectangle.right)}`,
+      rectangle,
+    );
+  }
+  return [...unique.values()].sort(compareViewportRectangles);
+}
+
+function parseViewportRectangle(value: unknown, bounds: ViewportRectangle): ViewportRectangle | null {
   if (!Array.isArray(value) || value.length !== 4 || !value.every(integer)) {
     return null;
   }
   const [top, bottom, left, right] = value as [number, number, number, number];
-  if (top < 0 || left < 0 || bottom <= top || right <= left) {
+  if (
+    top < bounds.top ||
+    bottom > bounds.bottom ||
+    left < bounds.left ||
+    right > bounds.right ||
+    bottom <= top ||
+    right <= left
+  ) {
     return null;
   }
-  return { ...target, top, bottom, left, right };
+  return { top, bottom, left, right };
+}
+
+function parseViewportGeometry(value: unknown, target: ViewportGeometryTarget): ViewportGeometry | null {
+  if (!Array.isArray(value) || value.length !== 5) {
+    return null;
+  }
+  const [top, bottom, left, right, rawRectangles] = value;
+  if (
+    !integer(top) ||
+    !integer(bottom) ||
+    !integer(left) ||
+    !integer(right) ||
+    top < 0 ||
+    left < 0 ||
+    bottom <= top ||
+    right <= left ||
+    !Array.isArray(rawRectangles)
+  ) {
+    return null;
+  }
+  const bounds = { top, bottom, left, right };
+  const rectangles: ViewportRectangle[] = [];
+  for (const rawRectangle of rawRectangles) {
+    const rectangle = parseViewportRectangle(rawRectangle, bounds);
+    if (rectangle === null) {
+      return null;
+    }
+    rectangles.push(rectangle);
+  }
+  return {
+    ...target,
+    ...bounds,
+    stationaryRectangles: normalizeViewportRectangles(rectangles),
+  };
 }
 
 function parseViewportGeometryResults(
@@ -327,11 +398,10 @@ function geometryFitsGrid(geometry: ViewportGeometry, dimensions: GridDimensions
   );
 }
 
-function sameViewportGeometry(left: ViewportGeometry | null, right: ViewportGeometry | null): boolean {
-  if (left === null || right === null) {
-    return left === right;
-  }
+function sameViewportBounds(left: ViewportGeometry | null, right: ViewportGeometry | null): boolean {
   return (
+    left !== null &&
+    right !== null &&
     left.grid === right.grid &&
     nvimHandleId(left.window) === nvimHandleId(right.window) &&
     left.top === right.top &&
@@ -347,19 +417,31 @@ function observeViewportGeometry(
 ): ViewportGeometryObservation {
   if (previous === undefined) {
     return {
+      enrichment: null,
       safeToEnrich: false,
       snapshot: { geometry, stable: true },
     };
   }
-  if (!sameViewportGeometry(previous.geometry, geometry)) {
+  if (!sameViewportBounds(previous.geometry, geometry)) {
     return {
+      enrichment: null,
       safeToEnrich: false,
       snapshot: { geometry, stable: false },
     };
   }
+  const current = geometry as ViewportGeometry;
+  const prior = previous.geometry as ViewportGeometry;
+  const enrichment = {
+    ...current,
+    stationaryRectangles: normalizeViewportRectangles([
+      ...prior.stationaryRectangles,
+      ...current.stationaryRectangles,
+    ]),
+  };
   return {
-    safeToEnrich: geometry !== null,
-    snapshot: { geometry, stable: true },
+    enrichment,
+    safeToEnrich: true,
+    snapshot: { geometry: current, stable: true },
   };
 }
 
@@ -392,6 +474,12 @@ function enrichViewportEvents(
           geometry.bottom,
           geometry.left,
           geometry.right,
+          geometry.stationaryRectangles.map((rectangle) => [
+            rectangle.top,
+            rectangle.bottom,
+            rectangle.left,
+            rectangle.right,
+          ]),
         ];
       }
       return blockedKeys.has(key) ? [...parameters, VIEWPORT_GEOMETRY_BLOCKED_MARKER] : parameters;
@@ -768,8 +856,8 @@ export class NvimSession {
         : null;
       const observation = observeViewportGeometry(this.viewportGeometrySnapshots.get(key), geometry);
       this.rememberViewportGeometry(key, observation.snapshot);
-      if (semanticKeys.has(key) && observation.safeToEnrich && geometry !== null) {
-        geometries.set(key, geometry);
+      if (semanticKeys.has(key) && observation.safeToEnrich && observation.enrichment !== null) {
+        geometries.set(key, observation.enrichment);
         blockedKeys.delete(key);
       }
     }

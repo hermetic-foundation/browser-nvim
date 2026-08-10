@@ -75,8 +75,8 @@ describe("Neovim session internals", () => {
       { grid: 2, window: 1000 },
       { grid: 3, window: 1001 },
     ]);
-    const left = sessionInternals.parseViewportGeometry([2, 22, 0, 80], { grid: 2, window: 1000 });
-    const right = sessionInternals.parseViewportGeometry([4, 18, 41, 80], { grid: 3, window: 1001 });
+    const left = sessionInternals.parseViewportGeometry([2, 22, 0, 80, []], { grid: 2, window: 1000 });
+    const right = sessionInternals.parseViewportGeometry([4, 18, 41, 80, []], { grid: 3, window: 1001 });
     expect(left).not.toBeNull();
     expect(right).not.toBeNull();
     const geometries = new Map([
@@ -88,11 +88,11 @@ describe("Neovim session internals", () => {
       [
         "win_viewport",
         [2, 1000, 0, 20, 10, 0, 200, 0],
-        [2, 1000, 3, 23, 11, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 22, 0, 80],
+        [2, 1000, 3, 23, 11, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 22, 0, 80, []],
       ],
       [
         "win_viewport",
-        [3, 1001, 4, 18, 12, 0, 200, -2, "browser.nvim.viewport-geometry", 4, 18, 41, 80],
+        [3, 1001, 4, 18, 12, 0, 200, -2, "browser.nvim.viewport-geometry", 4, 18, 41, 80, []],
       ],
       ["flush", []],
     ]);
@@ -103,7 +103,7 @@ describe("Neovim session internals", () => {
     const events = [["win_viewport", [2, window, 3, 23, 11, 0, 200, 3]], ["flush", []]];
 
     expect(sessionInternals.viewportGeometryTargets(events)).toEqual([{ grid: 2, window }]);
-    const geometry = sessionInternals.parseViewportGeometry([2, 22, 0, 80], { grid: 2, window });
+    const geometry = sessionInternals.parseViewportGeometry([2, 22, 0, 80, []], { grid: 2, window });
     expect(geometry).not.toBeNull();
     expect(
       sessionInternals.enrichViewportEvents(
@@ -113,10 +113,88 @@ describe("Neovim session internals", () => {
     ).toEqual([
       [
         "win_viewport",
-        [2, window, 3, 23, 11, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 22, 0, 80],
+        [2, window, 3, 23, 11, 0, 200, 3, "browser.nvim.viewport-geometry", 2, 22, 0, 80, []],
       ],
       ["flush", []],
     ]);
+  });
+
+  it("normalizes stationary float rectangles and carries them in viewport enrichment", () => {
+    const target = { grid: 2, window: 1000 };
+    const geometry = sessionInternals.parseViewportGeometry(
+      [
+        2,
+        22,
+        0,
+        80,
+        [
+          [8, 11, 40, 70],
+          [3, 5, 0, 80],
+          [8, 11, 40, 70],
+        ],
+      ],
+      target,
+    );
+
+    expect(geometry).toEqual({
+      ...target,
+      top: 2,
+      bottom: 22,
+      left: 0,
+      right: 80,
+      stationaryRectangles: [
+        { top: 3, bottom: 5, left: 0, right: 80 },
+        { top: 8, bottom: 11, left: 40, right: 70 },
+      ],
+    });
+    expect(
+      sessionInternals.enrichViewportEvents(
+        [["win_viewport", [2, 1000, 3, 23, 11, 0, 200, 3]], ["flush", []]],
+        new Map([["2:1000", geometry as NonNullable<typeof geometry>]]),
+      ),
+    ).toEqual([
+      [
+        "win_viewport",
+        [
+          2,
+          1000,
+          3,
+          23,
+          11,
+          0,
+          200,
+          3,
+          "browser.nvim.viewport-geometry",
+          2,
+          22,
+          0,
+          80,
+          [
+            [3, 5, 0, 80],
+            [8, 11, 40, 70],
+          ],
+        ],
+      ],
+      ["flush", []],
+    ]);
+  });
+
+  it("rejects malformed or out-of-viewport stationary float rectangles", () => {
+    const target = { grid: 2, window: 1000 };
+    const invalidRectangles = [
+      [[1, 3, 0, 10]],
+      [[3, 23, 0, 10]],
+      [[3, 4, -1, 10]],
+      [[3, 4, 0, 81]],
+      [[3, 3, 0, 10]],
+      [[3, 4, 10, 10]],
+      [[3, 4, 0]],
+      ["rectangle"],
+    ];
+    for (const rectangles of invalidRectangles) {
+      expect(sessionInternals.parseViewportGeometry([2, 22, 0, 80, rectangles], target)).toBeNull();
+    }
+    expect(sessionInternals.parseViewportGeometry([2, 22, 0, 80], target)).toBeNull();
   });
 
   it("marks semantic viewport redraws whose geometry is deliberately unsafe", () => {
@@ -133,8 +211,8 @@ describe("Neovim session internals", () => {
 
   it("enriches only a stable geometry snapshot and reconfirms layout changes", () => {
     const target = { grid: 2, window: 1000 };
-    const original = sessionInternals.parseViewportGeometry([2, 22, 0, 80], target);
-    const resized = sessionInternals.parseViewportGeometry([2, 18, 0, 80], target);
+    const original = sessionInternals.parseViewportGeometry([2, 22, 0, 80, []], target);
+    const resized = sessionInternals.parseViewportGeometry([2, 18, 0, 80, []], target);
     expect(original).not.toBeNull();
     expect(resized).not.toBeNull();
 
@@ -155,6 +233,59 @@ describe("Neovim session internals", () => {
       safeToEnrich: false,
       snapshot: { geometry: null, stable: false },
     });
+
+    const withFloats = sessionInternals.parseViewportGeometry(
+      [2, 22, 0, 80, [[2, 4, 0, 20]]],
+      target,
+    );
+    const reorderedDuplicates = sessionInternals.parseViewportGeometry(
+      [
+        2,
+        22,
+        0,
+        80,
+        [
+          [2, 4, 0, 20],
+          [2, 4, 0, 20],
+        ],
+      ],
+      target,
+    );
+    expect(sessionInternals.observeViewportGeometry(undefined, withFloats).snapshot).toMatchObject({
+      geometry: withFloats,
+    });
+    expect(
+      sessionInternals.observeViewportGeometry(
+        { geometry: withFloats, stable: true },
+        reorderedDuplicates,
+      ),
+    ).toMatchObject({ safeToEnrich: true, snapshot: { stable: true } });
+    expect(sessionInternals.observeViewportGeometry(stable.snapshot, withFloats)).toMatchObject({
+      enrichment: withFloats,
+      safeToEnrich: true,
+      snapshot: { geometry: withFloats, stable: true },
+    });
+
+    const movedFloats = sessionInternals.parseViewportGeometry(
+      [2, 22, 0, 80, [[3, 5, 0, 20]]],
+      target,
+    );
+    expect(
+      sessionInternals.observeViewportGeometry(
+        { geometry: withFloats, stable: true },
+        movedFloats,
+      ),
+    ).toEqual({
+      enrichment: {
+        ...movedFloats,
+        stationaryRectangles: [
+          { top: 2, bottom: 4, left: 0, right: 20 },
+          { top: 3, bottom: 5, left: 0, right: 20 },
+        ],
+      },
+      safeToEnrich: true,
+      snapshot: { geometry: movedFloats, stable: true },
+    });
   });
 
   it("parses batched geometry results and rejects malformed batches", () => {
@@ -167,7 +298,7 @@ describe("Neovim session internals", () => {
     expect(
       sessionInternals.parseViewportGeometryResults(
         [
-          ["ok", 2, 22, 0, 80],
+          ["ok", 2, 22, 0, 80, []],
           ["blocked"],
           ["unsupported"],
         ],
@@ -175,16 +306,24 @@ describe("Neovim session internals", () => {
       ),
     ).toEqual([
       {
-        geometry: { grid: 2, window: 1000, top: 2, bottom: 22, left: 0, right: 80 },
+        geometry: {
+          grid: 2,
+          window: 1000,
+          top: 2,
+          bottom: 22,
+          left: 0,
+          right: 80,
+          stationaryRectangles: [],
+        },
         status: "ok",
       },
       { status: "blocked" },
       { status: "unsupported" },
     ]);
-    expect(sessionInternals.parseViewportGeometryResults([["ok", 2, 22, 0, 80]], targets)).toBeNull();
+    expect(sessionInternals.parseViewportGeometryResults([["ok", 2, 22, 0, 80, []]], targets)).toBeNull();
     expect(
       sessionInternals.parseViewportGeometryResults(
-        [["ok", 2, 22, 0, 80], ["blocked", "extra"], ["unsupported"]],
+        [["ok", 2, 22, 0, 80, []], ["blocked", "extra"], ["unsupported"]],
         targets,
       ),
     ).toBeNull();
@@ -201,8 +340,8 @@ describe("Neovim session internals", () => {
     expect(sessionInternals.primaryGridDimensionsUpdate([["grid_line", [1, 0, 0, [["x"]], false]]])).toBeUndefined();
 
     const target = { grid: 2, window: 1000 };
-    const inside = sessionInternals.parseViewportGeometry([2, 23, 0, 80], target);
-    const tooTall = sessionInternals.parseViewportGeometry([2, 25, 0, 80], target);
+    const inside = sessionInternals.parseViewportGeometry([2, 23, 0, 80, []], target);
+    const tooTall = sessionInternals.parseViewportGeometry([2, 25, 0, 80, []], target);
     expect(inside).not.toBeNull();
     expect(tooTall).not.toBeNull();
     expect(sessionInternals.geometryFitsGrid(inside as NonNullable<typeof inside>, { columns: 80, rows: 24 })).toBe(true);

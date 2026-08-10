@@ -133,6 +133,18 @@ describe("canvas cursor animation", () => {
     expect(canvas.dataset.cursorOffsetRow).toBe("2.0000");
     expect(canvas.style.transform).toBe("translate(0px, 40px)");
 
+    animator.shiftViewport(2, METRICS, {
+      grid: 1,
+      top: 0,
+      bottom: 24,
+      left: 0,
+      right: 40,
+      rowDelta: 2,
+      stationaryRegions: [{ grid: 1, top: 8, bottom: 12, left: 0, right: 20 }],
+    });
+    expect(canvas.dataset.cursorOffsetRow).toBe("0.0000");
+    expect(canvas.style.transform).toBe("");
+
     animator.shiftViewport(1, METRICS, { grid: 1, top: 0, bottom: 24, left: 40, right: 80, rowDelta: 1 });
     expect(canvas.dataset.cursorOffsetRow).toBe("0.0000");
     expect(canvas.style.transform).toBe("");

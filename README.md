@@ -57,10 +57,12 @@ This is a visual transition for the single composed `ext_linegrid`: Neovim may
 also use `grid_scroll` for non-viewport cell copies. When a configuration forces
 a full window repaint and omits that optional copy event, the bridge enriches the
 semantic viewport delta with freshly queried Neovim API geometry after confirming
-that it matches the prior window layout. Layout transitions, visible floating
-windows, failed geometry checks, and batches that scroll multiple windows together
-snap instead of translating ambiguous composed pixels. Independent multi-window
-and overlay animation would require a future `ext_multigrid` renderer.
+that it matches the prior window layout. Intersecting floating windows remain
+stationary: the bridge identifies their composed rectangles and the browser masks
+those pixels out of both moving snapshots. Layout transitions, failed geometry
+checks, and batches that scroll multiple windows together snap instead of
+translating ambiguous composed pixels. Independent multi-window animation would
+require a future `ext_multigrid` renderer.
 
 ## Run
 

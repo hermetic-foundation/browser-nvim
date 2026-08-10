@@ -17,6 +17,7 @@ export interface GridScrollRegion {
   readonly left: number;
   readonly right: number;
   readonly rowDelta: number;
+  readonly stationaryRegions?: readonly GridDamageRegion[];
 }
 
 export interface GridDamageRegion {
@@ -52,10 +53,14 @@ interface MutableScrollEffect {
   semanticScrollDelta: number | null;
   semanticScrollCount: number;
   semanticGeometryBlocked: boolean;
-  semanticGeometry: GridDamageRegion | null;
+  semanticGeometry: ViewportGeometry | null;
   cursorRow: number | null | undefined;
   invalid: boolean;
   damage: GridDamageRegion[];
+}
+
+interface ViewportGeometry extends GridDamageRegion {
+  readonly stationaryRegions: readonly GridDamageRegion[];
 }
 
 interface PendingAnimation {
@@ -103,23 +108,67 @@ function isInteger(value: unknown): value is number {
 }
 
 function sameRegion(left: GridScrollRegion, right: GridScrollRegion): boolean {
+  const leftStationary = left.stationaryRegions ?? [];
+  const rightStationary = right.stationaryRegions ?? [];
   return (
     left.grid === right.grid &&
     left.top === right.top &&
     left.bottom === right.bottom &&
     left.left === right.left &&
-    left.right === right.right
+    left.right === right.right &&
+    leftStationary.length === rightStationary.length &&
+    leftStationary.every((region, index) => {
+      const other = rightStationary[index];
+      return (
+        other !== undefined &&
+        region.grid === other.grid &&
+        region.top === other.top &&
+        region.bottom === other.bottom &&
+        region.left === other.left &&
+        region.right === other.right
+      );
+    })
   );
 }
 
 function cursorInScrollRegion(cursor: GridCursor | null, scroll: GridScrollRegion): boolean {
-  return (
+  const insideViewport =
     cursor?.grid === scroll.grid &&
     cursor.row >= scroll.top &&
     cursor.row < scroll.bottom &&
     cursor.column >= scroll.left &&
-    cursor.column < scroll.right
+    cursor.column < scroll.right;
+  return (
+    insideViewport &&
+    !(scroll.stationaryRegions ?? []).some(
+      (region) =>
+        cursor !== null &&
+        cursor.row >= region.top &&
+        cursor.row < region.bottom &&
+        cursor.column >= region.left &&
+        cursor.column < region.right,
+    )
   );
+}
+
+function exactScrollWithStationaryRegions(
+  effect: MutableScrollEffect,
+  scroll: GridScrollRegion,
+): GridScrollRegion {
+  const geometry = effect.semanticGeometry;
+  if (
+    effect.semanticScrollCount !== 1 ||
+    effect.semanticScrollDelta !== scroll.rowDelta ||
+    geometry === null ||
+    geometry.top !== scroll.top ||
+    geometry.bottom !== scroll.bottom ||
+    geometry.left !== scroll.left ||
+    geometry.right !== scroll.right ||
+    geometry.stationaryRegions.length === 0
+  ) {
+    return scroll;
+  }
+  return { ...scroll, stationaryRegions: geometry.stationaryRegions };
 }
 
 function mergeScroll(effect: MutableScrollEffect, scroll: GridScrollRegion): void {
@@ -293,14 +342,14 @@ function inferPrimaryViewportScroll(
 
 function parseViewportGeometry(
   parameters: readonly unknown[],
-): GridDamageRegion | "blocked" | "invalid" | null {
+): ViewportGeometry | "blocked" | "invalid" | null {
   if (parameters[8] === VIEWPORT_GEOMETRY_BLOCKED_MARKER) {
     return "blocked";
   }
   if (parameters[8] !== VIEWPORT_GEOMETRY_MARKER) {
     return null;
   }
-  const [top, bottom, left, right] = parameters.slice(9, 13);
+  const [top, bottom, left, right, rawStationaryRegions] = parameters.slice(9, 14);
   if (
     !isInteger(top) ||
     !isInteger(bottom) ||
@@ -309,15 +358,62 @@ function parseViewportGeometry(
     top < 0 ||
     left < 0 ||
     bottom <= top ||
-    right <= left
+    right <= left ||
+    !Array.isArray(rawStationaryRegions)
   ) {
     return "invalid";
   }
-  return { grid: PRIMARY_GRID_ID, top, bottom, left, right };
+  const stationaryRegions = new Map<string, GridDamageRegion>();
+  for (const rawRegion of rawStationaryRegions) {
+    if (!Array.isArray(rawRegion) || rawRegion.length !== 4) {
+      return "invalid";
+    }
+    const [regionTop, regionBottom, regionLeft, regionRight] = rawRegion;
+    if (
+      !isInteger(regionTop) ||
+      !isInteger(regionBottom) ||
+      !isInteger(regionLeft) ||
+      !isInteger(regionRight) ||
+      regionTop < top ||
+      regionBottom > bottom ||
+      regionLeft < left ||
+      regionRight > right ||
+      regionBottom <= regionTop ||
+      regionRight <= regionLeft
+    ) {
+      return "invalid";
+    }
+    const region = {
+      grid: PRIMARY_GRID_ID,
+      top: regionTop,
+      bottom: regionBottom,
+      left: regionLeft,
+      right: regionRight,
+    };
+    stationaryRegions.set(
+      `${String(regionTop)}:${String(regionBottom)}:${String(regionLeft)}:${String(regionRight)}`,
+      region,
+    );
+  }
+  const normalizedRegions = [...stationaryRegions.values()].sort(
+    (leftRegion, rightRegion) =>
+      leftRegion.top - rightRegion.top ||
+      leftRegion.bottom - rightRegion.bottom ||
+      leftRegion.left - rightRegion.left ||
+      leftRegion.right - rightRegion.right,
+  );
+  return {
+    grid: PRIMARY_GRID_ID,
+    top,
+    bottom,
+    left,
+    right,
+    stationaryRegions: normalizedRegions,
+  };
 }
 
 function scrollFromViewportGeometry(
-  geometry: GridDamageRegion,
+  geometry: ViewportGeometry,
   columns: number | null,
   rows: number | null,
   rowDelta: number,
@@ -334,7 +430,10 @@ function scrollFromViewportGeometry(
   ) {
     return null;
   }
-  return { ...geometry, rowDelta };
+  const { stationaryRegions, ...region } = geometry;
+  return stationaryRegions.length === 0
+    ? { ...region, rowDelta }
+    : { ...region, rowDelta, stationaryRegions };
 }
 
 /** Collects redraw effects until Neovim makes them visible with `flush`. */
@@ -367,7 +466,10 @@ export class RedrawScrollTracker {
             committed.invalid = true;
             committed.scroll = null;
           } else if (this.pending.scroll !== null) {
-            mergeScroll(committed, this.pending.scroll);
+            mergeScroll(
+              committed,
+              exactScrollWithStationaryRegions(this.pending, this.pending.scroll),
+            );
           } else if (this.pending.semanticGeometryBlocked) {
             committed.invalid = true;
             committed.scroll = null;
@@ -544,6 +646,7 @@ export function scrollDrawGeometry(
 }
 
 function validForMetrics(scroll: GridScrollRegion, metrics: RendererMetrics): boolean {
+  const stationaryRegions = scroll.stationaryRegions ?? [];
   return (
     scroll.grid === PRIMARY_GRID_ID &&
     scroll.top >= 0 &&
@@ -552,7 +655,17 @@ function validForMetrics(scroll: GridScrollRegion, metrics: RendererMetrics): bo
     scroll.right <= metrics.columns &&
     scroll.bottom > scroll.top &&
     scroll.right > scroll.left &&
-    Math.abs(scroll.rowDelta) < scroll.bottom - scroll.top
+    Math.abs(scroll.rowDelta) < scroll.bottom - scroll.top &&
+    stationaryRegions.every(
+      (region) =>
+        region.grid === scroll.grid &&
+        region.top >= scroll.top &&
+        region.bottom <= scroll.bottom &&
+        region.left >= scroll.left &&
+        region.right <= scroll.right &&
+        region.bottom > region.top &&
+        region.right > region.left,
+    )
   );
 }
 
@@ -680,7 +793,7 @@ export class CanvasScrollAnimator {
     let target = -scroll.rowDelta;
     let velocity = 0;
     if (active !== null && sameRegion(active.scroll, scroll)) {
-      source = this.captureComposite();
+      source = this.captureComposite(scroll, metrics);
       target += active.target - active.position;
       velocity = active.velocity;
       this.stopActive(false);
@@ -688,7 +801,7 @@ export class CanvasScrollAnimator {
       if (active !== null) {
         this.stopActive(true);
       }
-      source = this.captureComposite();
+      source = this.captureComposite(scroll, metrics);
     }
     if (Math.abs(target) >= scroll.bottom - scroll.top) {
       this.cancel();
@@ -715,7 +828,7 @@ export class CanvasScrollAnimator {
 
     if (pending === null) {
       if (this.active !== null && this.refreshDestinationOnCommit) {
-        this.active.destination = this.captureBase();
+        this.active.destination = this.captureMaskedBase(this.active.scroll, metrics);
         this.refreshDestinationOnCommit = false;
         this.drawActive(metrics);
       }
@@ -730,7 +843,7 @@ export class CanvasScrollAnimator {
     this.refreshDestinationOnCommit = false;
     this.active = {
       ...pending,
-      destination: this.captureBase(),
+      destination: this.captureMaskedBase(pending.scroll, metrics),
       position: 0,
       velocity: pending.velocity,
       lastTimestamp: this.driver.now(),
@@ -755,7 +868,7 @@ export class CanvasScrollAnimator {
     this.cancel();
   }
 
-  private captureComposite(): HTMLCanvasElement {
+  private captureComposite(scroll: GridScrollRegion, metrics: RendererMetrics): HTMLCanvasElement {
     const source = this.captureBase();
     const context = source.getContext("2d");
     if (context === null) {
@@ -764,7 +877,11 @@ export class CanvasScrollAnimator {
     if (!this.overlayCanvas.hidden) {
       context.drawImage(this.overlayCanvas, 0, 0);
     }
-    return source;
+    return this.maskStationaryRegions(source, scroll, metrics);
+  }
+
+  private captureMaskedBase(scroll: GridScrollRegion, metrics: RendererMetrics): HTMLCanvasElement {
+    return this.maskStationaryRegions(this.captureBase(), scroll, metrics);
   }
 
   private captureBase(): HTMLCanvasElement {
@@ -777,6 +894,30 @@ export class CanvasScrollAnimator {
     }
     context.drawImage(this.baseCanvas, 0, 0);
     return source;
+  }
+
+  /** Removes composited float pixels before a captured grid is translated. */
+  private maskStationaryRegions(
+    canvas: HTMLCanvasElement,
+    scroll: GridScrollRegion,
+    metrics: RendererMetrics,
+  ): HTMLCanvasElement {
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D scroll masking is unavailable");
+    }
+    context.save();
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    for (const stationaryRegion of scroll.stationaryRegions ?? []) {
+      const geometry = scrollDrawGeometry(
+        { ...stationaryRegion, rowDelta: scroll.rowDelta },
+        metrics,
+        0,
+      );
+      context.clearRect(geometry.clipX, geometry.clipY, geometry.clipWidth, geometry.clipHeight);
+    }
+    context.restore();
+    return canvas;
   }
 
   private step(timestamp: number, metrics: RendererMetrics): void {
@@ -843,6 +984,19 @@ export class CanvasScrollAnimator {
       incomingGeometry.clipWidth,
       incomingGeometry.clipHeight,
     );
+    for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
+      const stationaryGeometry = scrollDrawGeometry(
+        { ...stationaryRegion, rowDelta: active.scroll.rowDelta },
+        metrics,
+        0,
+      );
+      context.clearRect(
+        stationaryGeometry.clipX,
+        stationaryGeometry.clipY,
+        stationaryGeometry.clipWidth,
+        stationaryGeometry.clipHeight,
+      );
+    }
     context.restore();
     this.viewportOffsetRows = active.position - active.target;
     if (notifyViewport) {
