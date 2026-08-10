@@ -37,11 +37,11 @@ clipboard-provider synchronization are not implemented yet. Browser paste uses
 Ctrl-V/Cmd-V; Ctrl-Q remains available as Vim's conventional visual-block
 equivalent when a literal Ctrl-V command is needed.
 
-Smooth scrolling animates Neovim's flushed vertical `grid_scroll` regions with
-a 300 ms spring response while keeping the logical screen, cursor, and
-accessibility mirror on the newest authoritative redraw. It snaps directly to
-that redraw for reduced motion, resizes, unsupported horizontal copies, and
-structurally incompatible updates.
+Smooth scrolling animates Neovim's flushed vertical `grid_scroll` regions and
+semantic `win_viewport.scroll_delta` updates with a 300 ms spring response while
+keeping the logical screen, cursor, and accessibility mirror on the newest
+authoritative redraw. It snaps directly to that redraw for reduced motion,
+resizes, unsupported horizontal copies, and structurally incompatible updates.
 
 Sessions start with `scrolloff=5`, so cursor-follow scrolling begins five lines
 before the top or bottom edge instead of waiting for the cursor to reach it.
@@ -50,9 +50,11 @@ command-line argument can set another value. The bridge also defines
 `g:browser_nvim` before startup files load so configuration can detect this UI.
 
 This is a visual transition for the single composed `ext_linegrid`: Neovim may
-also use `grid_scroll` for non-viewport cell copies. Exact window-semantic
-parity with Neovide would require a future `ext_multigrid` renderer consuming
-`win_viewport` events.
+also use `grid_scroll` for non-viewport cell copies. When a configuration forces
+a full window repaint and omits that optional copy event, the renderer combines
+the semantic viewport delta with the repainted primary-grid rows. Exact geometry
+for overlapping or independently scrolling windows would require a future
+`ext_multigrid` renderer, so narrow split-local semantic repaints safely snap.
 
 ## Run
 

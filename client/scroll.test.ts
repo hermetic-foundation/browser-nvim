@@ -115,6 +115,112 @@ describe("redraw scroll tracking", () => {
       ]),
     ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: false });
   });
+
+  it("uses semantic viewport deltas when a configured UI repaints instead of copying rows", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["line 002"]], false],
+          [1, 2, 0, [["line 003"]], false],
+          [1, 3, 0, [["line 004", 0, 10]], false],
+          [1, 4, 0, [["line 005"]], false],
+        ],
+        ["grid_cursor_goto", [1, 3, 0]],
+        ["win_viewport", [2, 1000, 1, 5, 3, 0, 200, 1]],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: { grid: 1, top: 1, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      damage: [],
+      cancelAnimation: false,
+    });
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 0, [["line 001"]], false],
+          [1, 2, 0, [["line 002"]], false],
+          [1, 3, 0, [["line 003", 0, 10]], false],
+          [1, 4, 0, [["line 004"]], false],
+        ],
+        ["grid_cursor_goto", [1, 3, 0]],
+        ["win_viewport", [2, 1000, 0, 4, 2, 0, 200, -1]],
+        ["flush", []],
+      ]),
+    ).toMatchObject({
+      scroll: { grid: 1, top: 1, bottom: 5, rowDelta: -1 },
+      cancelAnimation: false,
+    });
+  });
+
+  it("prefers exact grid-copy geometry and rejects ambiguous semantic viewports", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
+
+    expect(
+      tracker.observe([
+        ["grid_scroll", [1, 0, 5, 0, 10, 1, 0]],
+        ["win_viewport", [2, 1000, 1, 5, 3, 0, 200, 1]],
+        ["flush", []],
+      ]),
+    ).toMatchObject({
+      scroll: { grid: 1, top: 0, bottom: 5, rowDelta: 1 },
+      cancelAnimation: false,
+    });
+
+    expect(
+      tracker.observe([
+        ["grid_line", [1, 0, 0, [["changed"]], false], [1, 1, 0, [["changed"]], false]],
+        [
+          "win_viewport",
+          [2, 1000, 2, 6, 4, 0, 200, 1],
+          [3, 1001, 10, 14, 12, 0, 200, 1],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({
+      flushed: true,
+      scroll: null,
+      damage: [],
+      cancelAnimation: true,
+    });
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 2, [["left", 0, 4]], false],
+          [1, 2, 2, [["left", 0, 4]], false],
+          [1, 3, 2, [["left", 0, 4]], false],
+          [1, 4, 2, [["left", 0, 4]], false],
+        ],
+        ["grid_cursor_goto", [1, 2, 0]],
+        ["win_viewport", [2, 1000, 3, 7, 5, 0, 200, 1]],
+        ["flush", []],
+      ]),
+    ).toMatchObject({ scroll: null, cancelAnimation: true });
+
+    expect(
+      tracker.observe([
+        [
+          "grid_line",
+          [1, 1, 2, [["number"]], false],
+          [1, 2, 0, [["cursor", 0, 10]], false],
+          [1, 3, 2, [["number"]], false],
+          [1, 4, 0, [["status", 0, 10]], false],
+        ],
+        ["grid_cursor_goto", [1, 2, 0]],
+        ["win_viewport", [2, 1000, 4, 8, 6, 0, 200, 1]],
+        ["flush", []],
+      ]),
+    ).toMatchObject({ scroll: null, cancelAnimation: true });
+  });
 });
 
 describe("smooth scroll math", () => {
@@ -175,19 +281,22 @@ class FakeCanvas {
   public readonly dataset: Record<string, string> = {};
   public readonly style = { transform: "" };
   public readonly operations: CanvasOperation[] = [];
+  public readonly drawSources: CanvasImageSource[] = [];
   public readonly ownerDocument = {
     createElement: (): FakeCanvas => new FakeCanvas(),
   };
 
   public getContext(): CanvasRenderingContext2D {
     const operations = this.operations;
+    const drawSources = this.drawSources;
     return {
       beginPath(): void {},
       clearRect(): void {
         operations.push({ kind: "clear" });
       },
       clip(): void {},
-      drawImage(_image: CanvasImageSource, ...values: number[]): void {
+      drawImage(image: CanvasImageSource, ...values: number[]): void {
+        drawSources.push(image);
         if (values.length !== 8) {
           return;
         }
@@ -326,17 +435,18 @@ describe("canvas scroll animation", () => {
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
   });
 
-  it("keeps unrelated redraws moving while cancelling intersecting damage and cursor moves", () => {
+  it("keeps redraw target updates moving while cancelling incompatible cursor moves", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
     const overlay = new FakeCanvas();
     const cursor = new FakeCanvas();
+    const driver = new FakeAnimationDriver();
     const animator = new CanvasScrollAnimator(
       base as unknown as HTMLCanvasElement,
       overlay as unknown as HTMLCanvasElement,
       cursor as unknown as HTMLCanvasElement,
-      new FakeAnimationDriver(),
+      driver,
     );
     animator.resize();
     animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
@@ -346,12 +456,14 @@ describe("canvas scroll animation", () => {
     animator.invalidate([{ grid: 1, top: 4, bottom: 5, left: 0, right: 10 }]);
     animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
     expect(overlay.dataset.scrollState).toBe("animating");
+    const destinationBeforeRefresh = overlay.drawSources.at(-1);
 
     animator.invalidate([{ grid: 1, top: 2, bottom: 3, left: 0, right: 10 }]);
-    expect(overlay.dataset.scrollState).toBe("idle");
-
-    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
     animator.commit(METRICS, { grid: 1, row: 2, column: 0 });
+    expect(overlay.drawSources.at(-1)).not.toBe(destinationBeforeRefresh);
+    driver.runNext(100);
+    expect(overlay.dataset.scrollState).toBe("animating");
+
     animator.commit(METRICS, { grid: 1, row: 2, column: 1 });
     expect(overlay.dataset.scrollState).toBe("idle");
   });

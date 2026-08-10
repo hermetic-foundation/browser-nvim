@@ -6,6 +6,7 @@ export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
 const SETTLE_POSITION_EPSILON = 0.01;
 const SETTLE_VELOCITY_EPSILON = 0.1;
 const MAX_FRAME_DELTA_SECONDS = 0.1;
+const MIN_SEMANTIC_VIEWPORT_WIDTH_RATIO = 0.75;
 
 export interface GridScrollRegion {
   readonly grid: number;
@@ -46,6 +47,8 @@ export interface ScrollDrawGeometry {
 
 interface MutableScrollEffect {
   scroll: GridScrollRegion | null;
+  semanticScrollDelta: number | null;
+  semanticScrollCount: number;
   invalid: boolean;
   damage: GridDamageRegion[];
 }
@@ -58,7 +61,7 @@ interface PendingAnimation {
 }
 
 interface ActiveAnimation extends PendingAnimation {
-  readonly destination: HTMLCanvasElement;
+  destination: HTMLCanvasElement;
   readonly animateCursor: boolean;
   readonly cursorFinal: GridCursor | null;
   position: number;
@@ -81,7 +84,13 @@ const DEFAULT_DRIVER: AnimationDriver = {
 };
 
 function emptyEffect(): MutableScrollEffect {
-  return { scroll: null, invalid: false, damage: [] };
+  return {
+    scroll: null,
+    semanticScrollDelta: null,
+    semanticScrollCount: 0,
+    invalid: false,
+    damage: [],
+  };
 }
 
 function isInteger(value: unknown): value is number {
@@ -179,9 +188,98 @@ function parsePrimaryDamage(parameters: readonly unknown[]): GridDamageRegion | 
   };
 }
 
+function inferPrimaryViewportScroll(
+  damage: readonly GridDamageRegion[],
+  columns: number | null,
+  rows: number | null,
+  cursorRow: number | null,
+  rowDelta: number,
+): GridScrollRegion | null {
+  if (columns === null || rows === null || cursorRow === null || columns <= 0 || rows <= 0) {
+    return null;
+  }
+
+  const damagedRows = new Set<number>();
+  const wideDamageRows = new Set<number>();
+  const minimumWideDamage = Math.ceil(columns * MIN_SEMANTIC_VIEWPORT_WIDTH_RATIO);
+  for (const region of damage) {
+    if (
+      region.grid !== PRIMARY_GRID_ID ||
+      region.top < 0 ||
+      region.bottom > rows ||
+      region.bottom <= region.top ||
+      region.left < 0 ||
+      region.right > columns ||
+      region.right <= region.left
+    ) {
+      return null;
+    }
+    for (let row = region.top; row < region.bottom; row += 1) {
+      damagedRows.add(row);
+      if (region.right - region.left >= minimumWideDamage) {
+        wideDamageRows.add(row);
+      }
+    }
+  }
+
+  const orderedRows = [...damagedRows].sort((left, right) => left - right);
+  let bestStart = -1;
+  let bestLength = 0;
+  let bestIsTied = false;
+  let runStart = -1;
+  let previousRow = -2;
+
+  const considerRun = (start: number, end: number): void => {
+    const length = end - start + 1;
+    if (length > bestLength) {
+      bestStart = start;
+      bestLength = length;
+      bestIsTied = false;
+    } else if (length === bestLength) {
+      bestIsTied = true;
+    }
+  };
+
+  for (const row of orderedRows) {
+    if (row !== previousRow + 1) {
+      if (runStart >= 0) {
+        considerRun(runStart, previousRow);
+      }
+      runStart = row;
+    }
+    previousRow = row;
+  }
+  if (runStart >= 0) {
+    considerRun(runStart, previousRow);
+  }
+
+  if (
+    bestStart < 0 ||
+    bestIsTied ||
+    cursorRow < bestStart ||
+    cursorRow >= bestStart + bestLength ||
+    wideDamageRows.size !== 1 ||
+    !wideDamageRows.has(cursorRow) ||
+    Math.abs(rowDelta) >= bestLength
+  ) {
+    return null;
+  }
+  return {
+    grid: PRIMARY_GRID_ID,
+    top: bestStart,
+    bottom: bestStart + bestLength,
+    left: 0,
+    right: columns,
+    rowDelta,
+  };
+}
+
 /** Collects redraw effects until Neovim makes them visible with `flush`. */
 export class RedrawScrollTracker {
   private pending = emptyEffect();
+  private primaryColumns: number | null = null;
+  private primaryRows: number | null = null;
+  private primaryCursorRow: number | null = null;
 
   public observe(events: readonly unknown[]): ScrollRedrawDecision {
     const committed = emptyEffect();
@@ -206,6 +304,23 @@ export class RedrawScrollTracker {
             committed.scroll = null;
           } else if (this.pending.scroll !== null) {
             mergeScroll(committed, this.pending.scroll);
+          } else if (this.pending.semanticScrollCount > 1) {
+            committed.invalid = true;
+            committed.scroll = null;
+          } else if (this.pending.semanticScrollDelta !== null) {
+            const scroll = inferPrimaryViewportScroll(
+              this.pending.damage,
+              this.primaryColumns,
+              this.primaryRows,
+              this.primaryCursorRow,
+              this.pending.semanticScrollDelta,
+            );
+            if (scroll === null) {
+              committed.invalid = true;
+              committed.scroll = null;
+            } else {
+              mergeScroll(committed, scroll);
+            }
           } else {
             committed.damage.push(...this.pending.damage);
           }
@@ -224,12 +339,49 @@ export class RedrawScrollTracker {
           continue;
         }
 
+        if (eventName === "win_viewport") {
+          const scrollDelta = parameters[7];
+          if (scrollDelta === undefined || scrollDelta === 0) {
+            continue;
+          }
+          if (!isInteger(scrollDelta)) {
+            this.pending.invalid = true;
+            this.pending.scroll = null;
+          } else {
+            this.pending.semanticScrollCount += 1;
+            this.pending.semanticScrollDelta ??= scrollDelta;
+          }
+          continue;
+        }
+
+        if (eventName === "grid_resize" && parameters[0] === PRIMARY_GRID_ID) {
+          const columns = parameters[1];
+          const rows = parameters[2];
+          if (isInteger(columns) && columns > 0 && isInteger(rows) && rows > 0) {
+            this.primaryColumns = columns;
+            this.primaryRows = rows;
+          } else {
+            this.primaryColumns = null;
+            this.primaryRows = null;
+          }
+        }
+
+        if (eventName === "grid_cursor_goto" && parameters[0] === PRIMARY_GRID_ID) {
+          const row = parameters[1];
+          this.primaryCursorRow = isInteger(row) && row >= 0 ? row : null;
+        }
+
         if (
           (eventName === "grid_resize" || eventName === "grid_clear" || eventName === "grid_destroy") &&
           parameters[0] === PRIMARY_GRID_ID
         ) {
           this.pending.invalid = true;
           this.pending.scroll = null;
+          if (eventName === "grid_destroy") {
+            this.primaryColumns = null;
+            this.primaryRows = null;
+            this.primaryCursorRow = null;
+          }
           continue;
         }
 
@@ -255,6 +407,9 @@ export class RedrawScrollTracker {
 
   public reset(): void {
     this.pending = emptyEffect();
+    this.primaryColumns = null;
+    this.primaryRows = null;
+    this.primaryCursorRow = null;
   }
 }
 
@@ -319,6 +474,7 @@ export class CanvasScrollAnimator {
   private frameHandle: number | null = null;
   private reducedMotion = false;
   private hasRenderedFrame = false;
+  private refreshDestinationOnCommit = false;
 
   public get hasPendingAnimation(): boolean {
     return this.pending !== null;
@@ -368,21 +524,21 @@ export class CanvasScrollAnimator {
     }
   }
 
-  /** Cancels only when an ordinary redraw overlaps the animated viewport. */
+  /** Refreshes the animation target when an ordinary redraw overlaps it. */
   public invalidate(damage: readonly GridDamageRegion[]): void {
-    const animation = this.pending ?? this.active;
+    const active = this.active;
     if (
-      animation !== null &&
+      active !== null &&
       damage.some(
         (region) =>
-          region.grid === animation.scroll.grid &&
-          region.top < animation.scroll.bottom &&
-          region.bottom > animation.scroll.top &&
-          region.left < animation.scroll.right &&
-          region.right > animation.scroll.left,
+          region.grid === active.scroll.grid &&
+          region.top < active.scroll.bottom &&
+          region.bottom > active.scroll.top &&
+          region.left < active.scroll.right &&
+          region.right > active.scroll.left,
       )
     ) {
-      this.cancel();
+      this.refreshDestinationOnCommit = true;
     }
   }
 
@@ -457,6 +613,10 @@ export class CanvasScrollAnimator {
     if (pending === null) {
       if (this.active !== null && !this.sameCursor(this.active.cursorFinal, this.primaryCursor(cursor))) {
         this.stopActive(true);
+      } else if (this.active !== null && this.refreshDestinationOnCommit) {
+        this.active.destination = this.captureBase();
+        this.refreshDestinationOnCommit = false;
+        this.drawActive(metrics);
       }
       return;
     }
@@ -469,6 +629,7 @@ export class CanvasScrollAnimator {
     const cursorFinal = this.primaryCursor(cursor);
     const animateCursor =
       cursorFinal !== null && cursorFinal.row >= pending.scroll.top && cursorFinal.row < pending.scroll.bottom;
+    this.refreshDestinationOnCommit = false;
     this.active = {
       ...pending,
       destination: this.captureBase(),
@@ -608,6 +769,7 @@ export class CanvasScrollAnimator {
       this.overlayCanvas.dataset.lastScrollFrameCount = String(this.active.frameCount);
     }
     this.active = null;
+    this.refreshDestinationOnCommit = false;
     this.context.save();
     this.context.setTransform(1, 0, 0, 1, 0, 0);
     this.context.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
