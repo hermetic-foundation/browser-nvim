@@ -1,0 +1,96 @@
+# browser.nvim
+
+`browser.nvim` is a browser-native Neovim frontend. It renders Neovim's
+external UI protocol to a canvas and sends browser input back through the
+Neovim API. It is not a terminal emulator and does not allocate a TTY or PTY.
+
+```text
+browser canvas + input
+        │ same-origin JSON/WebSocket
+        ▼
+Node bridge
+        │ MessagePack-RPC over stdin/stdout pipes
+        ▼
+nvim --embed + nvim_ui_attach(ext_linegrid=true)
+```
+
+Each browser connection owns one embedded Neovim process. Redraw batches are
+applied in protocol order and painted only after Neovim's `flush` event.
+
+## Features
+
+- `ext_linegrid` rendering with 24-bit colors, highlight styles, cursor modes,
+  scrolling, wide characters, and high-DPI canvas backing
+- keyboard notation, Unicode, IME composition, browser paste, mouse, focus,
+  and responsive grid resizing through the dedicated Neovim UI API
+- a streaming MessagePack-RPC client for fragmented and concatenated frames
+- bounded input queues, WebSocket backpressure, and TERM-to-KILL child cleanup
+- a pinned Nix package, development shell, and checks using Neovim and Chromium
+- browser E2E tests against a real embedded Neovim and the installed Nix package
+
+The initial UI deliberately uses Neovim's single composited line grid. Neovim
+continues to compose splits, floating windows, messages, and command-line UI
+into that grid. Externalized popup-menu or message widgets and browser
+clipboard-provider synchronization are not implemented yet. Browser paste uses
+Ctrl-V/Cmd-V; Ctrl-Q remains available as Vim's conventional visual-block
+equivalent when a literal Ctrl-V command is needed.
+
+## Run
+
+With Nix flakes enabled:
+
+```sh
+nix run . -- --clean
+```
+
+Then open <http://127.0.0.1:4173>. Arguments after `--` are passed to the
+embedded Neovim after `--embed`. Omit `--clean` to use the normal Neovim
+configuration from the server's environment.
+
+The server accepts these optional environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BROWSER_NVIM_HOST` | `127.0.0.1` | HTTP and WebSocket bind address |
+| `BROWSER_NVIM_PORT` | `4173` | HTTP and WebSocket port |
+| `BROWSER_NVIM_CWD` | current directory | Working directory for Neovim |
+| `BROWSER_NVIM_NVIM` | `nvim` | Neovim executable; the Nix app supplies its pinned version |
+| `BROWSER_NVIM_ARGS_JSON` | CLI arguments | JSON array replacing Neovim CLI arguments |
+| `BROWSER_NVIM_STATIC_DIR` | `dist/client` | Built browser assets; set by the Nix app wrapper |
+| `BROWSER_NVIM_ENABLE_TEST_API` | disabled | Enables test-only buffer/session diagnostics |
+
+## Develop and verify
+
+```sh
+nix develop
+npm ci
+npm run dev
+```
+
+The Vite development server proxies `/api` to the concurrently running bridge;
+use the URL it prints for live-reloading development. Build the production
+client and server with `npm run build`.
+
+The authoritative verification command is:
+
+```sh
+nix flake check -L
+```
+
+It builds the installable package, type-checks, lints, runs unit tests, and
+drives Chromium through the installed package wrapper against a real Neovim
+process. For a faster iteration inside `nix develop`, use `npm run check`.
+
+## Security
+
+The default loopback bind is intentional. A connected browser can control a
+Neovim process with the server user's permissions, including invoking shell
+commands through Neovim. If exposing the service beyond one trusted machine,
+put it behind authentication and TLS and isolate the server process. Keep
+`BROWSER_NVIM_ENABLE_TEST_API` disabled outside automated tests because that
+endpoint exposes live buffer contents. WebSocket upgrades enforce same-origin
+browser requests, but the application does not provide user authentication.
+
+## License
+
+MIT; see [LICENSE](LICENSE).
