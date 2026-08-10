@@ -4,6 +4,7 @@ import { TextDecoder } from "node:util";
 import WebSocket, { type RawData } from "ws";
 
 import {
+  MAX_TEXT_BYTES,
   PROTOCOL_VERSION,
   type ApiVersion,
   type ClientMessage,
@@ -21,12 +22,21 @@ export interface NvimSessionOptions {
   readonly executable: string;
   readonly arguments: readonly string[];
   readonly cwd: string;
+  readonly closeGracePeriodMs?: number;
+  readonly terminateGracePeriodMs?: number;
   readonly spawnProcess?: (
     executable: string,
     arguments_: readonly string[],
     cwd: string,
   ) => ChildProcessWithoutNullStreams;
 }
+
+const DEFAULT_CLOSE_GRACE_PERIOD_MS = 750;
+const DEFAULT_TERMINATE_GRACE_PERIOD_MS = 750;
+const INPUT_RETRY_DELAY_MS = 1;
+const MAX_CONSECUTIVE_INPUT_STALLS = 100;
+const MAX_QUEUED_CLIENT_MESSAGES = 512;
+const MAX_WEBSOCKET_BUFFERED_BYTES = MAX_TEXT_BYTES * 4;
 
 export interface SessionDiagnostics {
   readonly pid: number | null;
@@ -119,6 +129,29 @@ function remainingInputAfterBytes(input: string, consumedBytes: number): string 
   throw new Error("nvim_input returned an inconsistent byte count");
 }
 
+async function writeNvimInput(
+  input: string,
+  request: (remaining: string) => Promise<number>,
+  wait: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, INPUT_RETRY_DELAY_MS)),
+  maximumStalls = MAX_CONSECUTIVE_INPUT_STALLS,
+): Promise<void> {
+  let remaining = input;
+  let consecutiveStalls = 0;
+  while (remaining.length > 0) {
+    const consumedBytes = await request(remaining);
+    if (consumedBytes === 0) {
+      consecutiveStalls += 1;
+      if (consecutiveStalls > maximumStalls) {
+        throw new Error(`nvim_input made no progress after ${String(maximumStalls)} retries`);
+      }
+      await wait();
+      continue;
+    }
+    consecutiveStalls = 0;
+    remaining = remainingInputAfterBytes(remaining, consumedBytes);
+  }
+}
+
 export class NvimSession {
   public readonly closed: Promise<RpcCloseInfo>;
   public readonly ready: Promise<void>;
@@ -127,9 +160,12 @@ export class NvimSession {
   private readonly process: ChildProcessWithoutNullStreams;
   private readonly rpc: NvimRpcClient;
   private readonly metadata: Promise<ApiMetadata>;
+  private readonly closeGracePeriodMs: number;
+  private readonly terminateGracePeriodMs: number;
   private resolveReady!: () => void;
   private rejectReady!: (error: Error) => void;
   private operationQueue: Promise<void> = Promise.resolve();
+  private queuedClientMessages = 0;
   private attached = false;
   private closing = false;
   private readySettled = false;
@@ -139,6 +175,8 @@ export class NvimSession {
     const spawnProcess = options.spawnProcess ?? defaultSpawn;
     this.process = spawnProcess(options.executable, ["--embed", ...options.arguments], options.cwd);
     this.rpc = new NvimRpcClient(this.process);
+    this.closeGracePeriodMs = options.closeGracePeriodMs ?? DEFAULT_CLOSE_GRACE_PERIOD_MS;
+    this.terminateGracePeriodMs = options.terminateGracePeriodMs ?? DEFAULT_TERMINATE_GRACE_PERIOD_MS;
     this.closed = this.rpc.closed;
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
@@ -169,17 +207,21 @@ export class NvimSession {
     void this.closed.then((info) => this.handleClosed(info));
   }
 
-  public async close(): Promise<RpcCloseInfo> {
+  public close(): Promise<RpcCloseInfo> {
     if (!this.closing) {
       this.closing = true;
       this.rejectReadyOnce(new Error("Neovim session closed before UI attachment"));
-      const forceKill = setTimeout(() => {
-        if (!this.rpc.isClosed) {
-          this.process.kill("SIGTERM");
-        }
-      }, 1_000);
-      forceKill.unref();
-      void this.rpc.close().finally(() => clearTimeout(forceKill));
+      void this.rpc.close();
+
+      const terminate = setTimeout(() => this.signalProcess("SIGTERM"), this.closeGracePeriodMs);
+      const kill = setTimeout(
+        () => this.signalProcess("SIGKILL"),
+        this.closeGracePeriodMs + this.terminateGracePeriodMs,
+      );
+      void this.closed.finally(() => {
+        clearTimeout(terminate);
+        clearTimeout(kill);
+      });
     }
     return this.closed;
   }
@@ -227,6 +269,18 @@ export class NvimSession {
   }
 
   private enqueueMessage(data: RawData, isBinary: boolean): void {
+    if (this.closing) {
+      return;
+    }
+    if (this.queuedClientMessages >= MAX_QUEUED_CLIENT_MESSAGES) {
+      this.send({ type: "error", message: "Too many queued client messages", fatal: true });
+      if (this.socket.readyState === WebSocket.OPEN) {
+        this.socket.close(1008, "client message queue exceeded");
+      }
+      void this.close();
+      return;
+    }
+    this.queuedClientMessages += 1;
     this.operationQueue = this.operationQueue
       .then(async () => {
         if (isBinary) {
@@ -244,7 +298,12 @@ export class NvimSession {
         }
       })
       .catch((error: unknown) => {
-        this.send({ type: "error", message: errorMessage(error), fatal: false });
+        if (!this.closing) {
+          this.send({ type: "error", message: errorMessage(error), fatal: false });
+        }
+      })
+      .finally(() => {
+        this.queuedClientMessages -= 1;
       });
   }
 
@@ -304,11 +363,7 @@ export class NvimSession {
   }
 
   private async input(keys: string): Promise<void> {
-    let remaining = keys;
-    while (remaining.length > 0) {
-      const consumedBytes = await this.rpc.request<number>("nvim_input", [remaining]);
-      remaining = remainingInputAfterBytes(remaining, consumedBytes);
-    }
+    await writeNvimInput(keys, (remaining) => this.rpc.request<number>("nvim_input", [remaining]));
   }
 
   private handleNotification(method: string, parameters: readonly unknown[]): void {
@@ -349,7 +404,24 @@ export class NvimSession {
 
   private send(message: ServerMessage): void {
     if (this.socket.readyState === WebSocket.OPEN) {
+      if (this.socket.bufferedAmount > MAX_WEBSOCKET_BUFFERED_BYTES) {
+        this.socket.close(1013, "browser is not consuming UI updates");
+        void this.close();
+        return;
+      }
       this.socket.send(JSON.stringify(message));
+    }
+  }
+
+  private signalProcess(signal: NodeJS.Signals): void {
+    if (this.rpc.isClosed) {
+      return;
+    }
+    try {
+      this.process.kill(signal);
+    } catch {
+      // Process exit and escalation timers can race. The next close event or
+      // escalation step remains responsible for settling the session.
     }
   }
 
@@ -372,4 +444,4 @@ export function createNvimSession(socket: WebSocket, options: NvimSessionOptions
   return new NvimSession(socket, options);
 }
 
-export const sessionInternals = { parseApiMetadata, remainingInputAfterBytes };
+export const sessionInternals = { parseApiMetadata, remainingInputAfterBytes, writeNvimInput };

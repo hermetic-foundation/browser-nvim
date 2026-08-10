@@ -11,6 +11,8 @@ import { createNvimSession, type NvimSession } from "./session";
 
 const config = readServerConfig();
 const sessions = new Set<NvimSession>();
+const SHUTDOWN_TIMEOUT_MS = 4_000;
+let stopping = false;
 
 const contentTypes: Readonly<Record<string, string>> = {
   ".css": "text/css; charset=utf-8",
@@ -122,6 +124,11 @@ const webSockets = new WebSocketServer({
 });
 
 server.on("upgrade", (request, socket, head) => {
+  if (stopping) {
+    socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
   if (url.pathname !== "/api/nvim") {
     socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
@@ -152,18 +159,37 @@ server.listen(config.port, config.host, () => {
   console.log(`${APP_NAME} listening on http://${config.host}:${config.port}`);
 });
 
-let stopping = false;
 function shutdown(): void {
   if (stopping) {
     return;
   }
   stopping = true;
+
+  // Stop accepting HTTP and WebSocket connections before waiting on editor
+  // processes. A misbehaving child must not keep the public listener alive.
+  server.close();
+  for (const socket of webSockets.clients) {
+    socket.close(1001, "server shutting down");
+  }
   webSockets.close();
-  void Promise.allSettled([...sessions].map((session) => session.close())).finally(() => {
-    server.close();
+
+  const deadline = setTimeout(() => {
+    for (const socket of webSockets.clients) {
+      socket.terminate();
+    }
+    server.closeAllConnections();
+    console.error(`Shutdown exceeded ${String(SHUTDOWN_TIMEOUT_MS)}ms; forcing exit`);
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+
+  void Promise.allSettled([...sessions].map((session) => session.close())).then(() => {
+    clearTimeout(deadline);
+    for (const socket of webSockets.clients) {
+      socket.terminate();
+    }
+    server.closeAllConnections();
   });
 }
 
 process.once("SIGINT", shutdown);
 process.once("SIGTERM", shutdown);
-

@@ -1,11 +1,16 @@
 import { defineConfig } from "@playwright/test";
 
-const port = 4173;
+const port = Number(process.env.BROWSER_NVIM_E2E_PORT ?? "4173");
+if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+  throw new Error("BROWSER_NVIM_E2E_PORT must be an integer between 1 and 65535");
+}
 const chromiumExecutable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const webServerCommand = process.env.BROWSER_NVIM_E2E_SERVER_COMMAND ?? "node dist/server/index.cjs";
 
 export default defineConfig({
   testDir: "tests/e2e",
   fullyParallel: false,
+  workers: 1,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? "line" : "list",
@@ -21,7 +26,7 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: "node dist/server/index.cjs",
+    command: webServerCommand,
     env: {
       BROWSER_NVIM_ARGS_JSON: JSON.stringify(["--clean", "-n", "-i", "NONE"]),
       BROWSER_NVIM_ENABLE_TEST_API: "1",

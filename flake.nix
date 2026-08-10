@@ -92,13 +92,14 @@
         src = source;
         npmDeps = package.npmDeps;
         dontNpmBuild = true;
-        nativeBuildInputs = [pkgs.chromium pkgs.neovim];
+        nativeBuildInputs = [pkgs.chromium];
+        BROWSER_NVIM_E2E_SERVER_COMMAND = pkgs.lib.getExe package;
         PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = pkgs.lib.getExe pkgs.chromium;
         installPhase = ''
           runHook preInstall
           export HOME="$TMPDIR/home"
           mkdir -p "$HOME"
-          npm run test:e2e
+          ./node_modules/.bin/playwright test
           touch "$out"
           runHook postInstall
         '';

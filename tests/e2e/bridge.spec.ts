@@ -10,13 +10,18 @@ interface SessionDiagnostics {
   readonly uis: readonly Record<string, unknown>[];
 }
 
+interface HealthResponse {
+  readonly sessions: number;
+  readonly status: "ok";
+}
+
 type HarnessWindow = Window & {
   browserNvimMessages?: ServerMessage[];
   browserNvimSocket?: WebSocket;
 };
 
 async function connectUi(page: Page, columns = 80, rows = 24): Promise<ReadyMessage> {
-  await page.goto("/");
+  await page.goto("/?manual=1");
 
   return page.evaluate(
     ({ initialColumns, initialRows }) =>
@@ -108,5 +113,10 @@ test("owns a real embedded Neovim UI session", async ({ page, request }) => {
       return ((await response.json()) as SessionDiagnostics[]).length;
     })
     .toBe(0);
+  await expect
+    .poll(async () => {
+      const response = await request.get("/api/health");
+      return response.json() as Promise<HealthResponse>;
+    })
+    .toEqual({ status: "ok", sessions: 0 });
 });
-

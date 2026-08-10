@@ -1,6 +1,51 @@
-import { describe, expect, it } from "vitest";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 
-import { sessionInternals } from "./session";
+import WebSocket from "ws";
+import { describe, expect, it, vi } from "vitest";
+
+import { NvimSession, sessionInternals } from "./session";
+
+interface FakeProcess {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly signals: NodeJS.Signals[];
+  readonly stdin: PassThrough;
+}
+
+function createFakeProcess(): FakeProcess {
+  const emitter = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const signals: NodeJS.Signals[] = [];
+  const shape = Object.assign(emitter, {
+    stdin,
+    stdout,
+    stderr,
+    pid: 42,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill: (signal: NodeJS.Signals = "SIGTERM") => {
+      signals.push(signal);
+      if (signal === "SIGKILL") {
+        shape.signalCode = signal;
+        emitter.emit("exit", null, signal);
+      }
+      return true;
+    },
+  });
+  return { child: shape as unknown as ChildProcessWithoutNullStreams, signals, stdin };
+}
+
+function createFakeSocket(): WebSocket {
+  const emitter = new EventEmitter();
+  return Object.assign(emitter, {
+    readyState: WebSocket.OPEN,
+    send: vi.fn(),
+    close: vi.fn(),
+  }) as unknown as WebSocket;
+}
 
 describe("Neovim session internals", () => {
   it("reads supported UI metadata", () => {
@@ -28,5 +73,65 @@ describe("Neovim session internals", () => {
     expect(() => sessionInternals.remainingInputAfterBytes("λ", 1)).toThrow(/middle/);
     expect(() => sessionInternals.remainingInputAfterBytes("λ", 3)).toThrow(/2-byte input/);
   });
-});
 
+  it("retries a full Neovim input buffer without dropping Unicode keys", async () => {
+    const requests: string[] = [];
+    const consumed = [0, 0, 2, 3];
+    const waits = vi.fn(async () => undefined);
+
+    await sessionInternals.writeNvimInput(
+      "λ界",
+      async (remaining) => {
+        requests.push(remaining);
+        return consumed.shift() ?? 0;
+      },
+      waits,
+    );
+
+    expect(requests).toEqual(["λ界", "λ界", "λ界", "界"]);
+    expect(waits).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds retries when Neovim's input buffer never makes progress", async () => {
+    const waits = vi.fn(async () => undefined);
+
+    await expect(
+      sessionInternals.writeNvimInput("x", async () => 0, waits, 2),
+    ).rejects.toThrow("nvim_input made no progress after 2 retries");
+    expect(waits).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds teardown by closing stdin, then escalating from TERM to KILL", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeProcess();
+      const session = new NvimSession(createFakeSocket(), {
+        executable: "nvim",
+        arguments: ["--clean"],
+        cwd: "/tmp",
+        closeGracePeriodMs: 10,
+        terminateGracePeriodMs: 20,
+        spawnProcess: () => fake.child,
+      });
+
+      const closed = session.close();
+      expect(session.close()).toBe(closed);
+      expect(fake.stdin.writableEnded).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(9);
+      expect(fake.signals).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.signals).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(fake.signals).toEqual(["SIGTERM", "SIGKILL"]);
+
+      await expect(closed).resolves.toMatchObject({
+        code: null,
+        signal: "SIGKILL",
+        requested: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
