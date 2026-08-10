@@ -461,6 +461,9 @@ describe("canvas scroll animation", () => {
     expect(overlay.hidden).toBe(false);
     expect(overlay.dataset.scrollState).toBe("animating");
     expect(overlay.dataset.scrollAnimationCount).toBe("1");
+    expect(animator.cursorViewportOffsetRows({ grid: 1, row: 2, column: 4 })).toBe(1);
+    expect(animator.cursorViewportOffsetRows({ grid: 1, row: 2, column: 1 })).toBe(0);
+    expect(animator.cursorViewportOffsetRows({ grid: 1, row: 4, column: 4 })).toBe(0);
     expect(overlay.operations).toContainEqual({ kind: "rect", x: 30, y: 40, width: 90, height: 120 });
     expect(overlay.operations.filter((operation) => operation.kind === "draw")).toEqual([
       {

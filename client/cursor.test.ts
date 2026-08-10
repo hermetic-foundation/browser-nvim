@@ -120,6 +120,24 @@ describe("canvas cursor animation", () => {
     expect(canvas.style.transform).toBe("");
   });
 
+  it("applies viewport motion only when the cursor belongs to the scrolling region", () => {
+    const canvas = new FakeCanvas();
+    const animator = new CanvasCursorAnimator(canvas as unknown as HTMLCanvasElement, new FakeAnimationDriver());
+    animator.commit(METRICS, primaryCursor(10, 4), 0);
+
+    animator.shiftViewport(2, METRICS, { grid: 1, top: 0, bottom: 24, left: 40, right: 80, rowDelta: 2 });
+    expect(canvas.dataset.cursorOffsetRow).toBe("0.0000");
+    expect(canvas.style.transform).toBe("");
+
+    animator.shiftViewport(2, METRICS, { grid: 1, top: 0, bottom: 24, left: 0, right: 40, rowDelta: 2 });
+    expect(canvas.dataset.cursorOffsetRow).toBe("2.0000");
+    expect(canvas.style.transform).toBe("translate(0px, 40px)");
+
+    animator.shiftViewport(1, METRICS, { grid: 1, top: 0, bottom: 24, left: 40, right: 80, rowDelta: 1 });
+    expect(canvas.dataset.cursorOffsetRow).toBe("0.0000");
+    expect(canvas.style.transform).toBe("");
+  });
+
   it("snaps for reduced motion, resize, and non-primary cursors", () => {
     const canvas = new FakeCanvas();
     const animator = new CanvasCursorAnimator(canvas as unknown as HTMLCanvasElement, new FakeAnimationDriver());

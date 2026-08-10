@@ -1,6 +1,6 @@
 import { PRIMARY_GRID_ID, type GridCursor } from "./grid";
 import type { RendererMetrics } from "./renderer";
-import { advanceCriticalSpring } from "./scroll";
+import { advanceCriticalSpring, type GridScrollRegion } from "./scroll";
 
 export const DEFAULT_CURSOR_ANIMATION_DURATION_MS = 150;
 
@@ -31,6 +31,16 @@ function primaryPoint(cursor: GridCursor | null): CursorPoint | null {
 
 function samePoint(left: CursorPoint, right: CursorPoint): boolean {
   return left.column === right.column && left.row === right.row;
+}
+
+function pointInScrollRegion(point: CursorPoint, scroll: GridScrollRegion): boolean {
+  return (
+    scroll.grid === PRIMARY_GRID_ID &&
+    point.row >= scroll.top &&
+    point.row < scroll.bottom &&
+    point.column >= scroll.left &&
+    point.column < scroll.right
+  );
 }
 
 /** Smooths the cursor independently while composing with the viewport's moving coordinate frame. */
@@ -108,18 +118,26 @@ export class CanvasCursorAnimator {
   }
 
   /** Moves the cursor's coordinate frame with an in-flight viewport animation. */
-  public shiftViewport(viewportOffsetRows: number, metrics: RendererMetrics): void {
+  public shiftViewport(
+    viewportOffsetRows: number,
+    metrics: RendererMetrics,
+    scroll?: GridScrollRegion | null,
+  ): void {
+    const appliedOffsetRows =
+      scroll === undefined || (scroll !== null && this.base !== null && pointInScrollRegion(this.base, scroll))
+        ? viewportOffsetRows
+        : 0;
     if (
       this.base === null ||
       this.target === null ||
-      !Number.isFinite(viewportOffsetRows) ||
-      viewportOffsetRows === this.viewportOffsetRows
+      !Number.isFinite(appliedOffsetRows) ||
+      appliedOffsetRows === this.viewportOffsetRows
     ) {
       return;
     }
-    const delta = viewportOffsetRows - this.viewportOffsetRows;
+    const delta = appliedOffsetRows - this.viewportOffsetRows;
     this.metrics = metrics;
-    this.viewportOffsetRows = viewportOffsetRows;
+    this.viewportOffsetRows = appliedOffsetRows;
     this.positionRow += delta;
     this.target = { ...this.target, row: this.target.row + delta };
     this.drawOffset();

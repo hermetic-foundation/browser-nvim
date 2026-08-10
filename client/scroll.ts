@@ -1,4 +1,4 @@
-import { PRIMARY_GRID_ID } from "./grid";
+import { PRIMARY_GRID_ID, type GridCursor } from "./grid";
 import type { RendererMetrics } from "./renderer";
 
 export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
@@ -109,6 +109,16 @@ function sameRegion(left: GridScrollRegion, right: GridScrollRegion): boolean {
     left.bottom === right.bottom &&
     left.left === right.left &&
     left.right === right.right
+  );
+}
+
+function cursorInScrollRegion(cursor: GridCursor | null, scroll: GridScrollRegion): boolean {
+  return (
+    cursor?.grid === scroll.grid &&
+    cursor.row >= scroll.top &&
+    cursor.row < scroll.bottom &&
+    cursor.column >= scroll.left &&
+    cursor.column < scroll.right
   );
 }
 
@@ -561,14 +571,20 @@ export class CanvasScrollAnimator {
     return this.pending !== null;
   }
 
-  public get cursorViewportOffsetRows(): number {
-    return this.viewportOffsetRows;
+  public cursorViewportOffsetRows(cursor: GridCursor | null): number {
+    return this.active !== null && cursorInScrollRegion(cursor, this.active.scroll)
+      ? this.viewportOffsetRows
+      : 0;
   }
 
   public constructor(
     private readonly baseCanvas: HTMLCanvasElement,
     private readonly overlayCanvas: HTMLCanvasElement,
-    private readonly onViewportOffsetChange: (rows: number, metrics: RendererMetrics) => void = () => undefined,
+    private readonly onViewportOffsetChange: (
+      rows: number,
+      metrics: RendererMetrics,
+      scroll: GridScrollRegion | null,
+    ) => void = () => undefined,
     driver: AnimationDriver = DEFAULT_DRIVER,
   ) {
     const context = overlayCanvas.getContext("2d");
@@ -829,7 +845,7 @@ export class CanvasScrollAnimator {
     context.restore();
     this.viewportOffsetRows = active.position - active.target;
     if (notifyViewport) {
-      this.onViewportOffsetChange(this.viewportOffsetRows, metrics);
+      this.onViewportOffsetChange(this.viewportOffsetRows, metrics, active.scroll);
     }
     this.overlayCanvas.dataset.scrollOffset = active.position.toFixed(4);
     this.overlayCanvas.dataset.scrollTranslationY = String(geometry.translationY);
@@ -838,6 +854,7 @@ export class CanvasScrollAnimator {
   }
 
   private stopActive(resetVelocity: boolean): void {
+    const stoppedScroll = this.active?.scroll ?? null;
     if (this.frameHandle !== null) {
       this.driver.cancelFrame(this.frameHandle);
       this.frameHandle = null;
@@ -862,7 +879,7 @@ export class CanvasScrollAnimator {
       if (this.viewportOffsetRows !== 0) {
         this.viewportOffsetRows = 0;
         if (this.metrics !== null) {
-          this.onViewportOffsetChange(0, this.metrics);
+          this.onViewportOffsetChange(0, this.metrics, stoppedScroll);
         }
       }
     }

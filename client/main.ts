@@ -40,8 +40,8 @@ const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
 const scrollTracker = new RedrawScrollTracker();
 const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
-const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, (rows, metrics) =>
-  cursorAnimator.shiftViewport(rows, metrics),
+const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, (rows, metrics, scroll) =>
+  cursorAnimator.shiftViewport(rows, metrics, scroll),
 );
 const composition = new CompositionInput();
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -110,7 +110,11 @@ function render(): void {
   const snapshot = renderer.render(gridState);
   lastRenderedRevision = snapshot.revision;
   scrollAnimator.commit(renderer.metrics);
-  cursorAnimator.commit(renderer.metrics, snapshot.cursor, scrollAnimator.cursorViewportOffsetRows);
+  cursorAnimator.commit(
+    renderer.metrics,
+    snapshot.cursor,
+    scrollAnimator.cursorViewportOffsetRows(snapshot.cursor),
+  );
   publishSnapshot(snapshot);
 }
 
