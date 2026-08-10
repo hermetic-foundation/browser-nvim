@@ -6,6 +6,21 @@ interface UiDiagnostics {
   readonly uis: readonly Record<string, unknown>[];
 }
 
+interface RedrawProtocolTrace {
+  readonly messageCount: number;
+  readonly semanticDeltas: readonly number[];
+  readonly gridScrollObserved: boolean;
+}
+
+interface SemanticMoveResult {
+  readonly moves: number;
+  readonly trace: RedrawProtocolTrace;
+}
+
+type RedrawTraceWindow = Window & {
+  browserNvimRedrawTrace?: unknown[][];
+};
+
 async function sessions(request: APIRequestContext): Promise<UiDiagnostics[]> {
   const response = await request.get("/api/test/sessions");
   expect(response.ok()).toBe(true);
@@ -27,6 +42,96 @@ async function populateScrollableBuffer(page: Page): Promise<void> {
   await page.keyboard.press("g");
   await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toMatch(/^line 001/);
   await expect(page.getByTestId("nvim-scroll-layer")).toHaveAttribute("data-scroll-state", "idle");
+}
+
+async function installRedrawTrace(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const NativeWebSocket = window.WebSocket;
+    class TracedWebSocket extends NativeWebSocket {
+      public constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols ?? []);
+        this.addEventListener("message", (event) => {
+          try {
+            const message = JSON.parse(String(event.data)) as { readonly events?: unknown; readonly type?: unknown };
+            if (message.type === "redraw" && Array.isArray(message.events)) {
+              const runtime = window as RedrawTraceWindow;
+              runtime.browserNvimRedrawTrace ??= [];
+              runtime.browserNvimRedrawTrace.push(message.events);
+            }
+          } catch {
+            // The application owns protocol validation; this trace is observation-only.
+          }
+        });
+      }
+    }
+
+    Object.defineProperty(window, "WebSocket", {
+      configurable: true,
+      value: TracedWebSocket,
+      writable: true,
+    });
+    (window as RedrawTraceWindow).browserNvimRedrawTrace = [];
+  });
+}
+
+async function clearRedrawTrace(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as RedrawTraceWindow).browserNvimRedrawTrace = [];
+  });
+}
+
+async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
+  return page.evaluate(() => {
+    const messages = (window as RedrawTraceWindow).browserNvimRedrawTrace ?? [];
+    const semanticDeltas: number[] = [];
+    let gridScrollObserved = false;
+
+    for (const events of messages) {
+      const hasGridScroll = events.some((event) => Array.isArray(event) && event[0] === "grid_scroll");
+      gridScrollObserved ||= hasGridScroll;
+      for (const event of events) {
+        if (!Array.isArray(event) || event[0] !== "win_viewport") {
+          continue;
+        }
+        for (let index = 1; index < event.length; index += 1) {
+          const parameters = event[index];
+          const delta = Array.isArray(parameters) ? parameters[7] : undefined;
+          if (typeof delta === "number" && Number.isInteger(delta) && delta !== 0) {
+            semanticDeltas.push(delta);
+          }
+        }
+      }
+    }
+
+    return { messageCount: messages.length, semanticDeltas, gridScrollObserved };
+  });
+}
+
+async function moveUntilSemanticScroll(
+  page: Page,
+  key: "ArrowDown" | "ArrowUp",
+  maximumMoves: number,
+): Promise<SemanticMoveResult> {
+  for (let move = 0; move < maximumMoves; move += 1) {
+    await clearRedrawTrace(page);
+    await page.keyboard.press(key);
+    await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
+    await page.clock.runFor(20);
+    const trace = await readRedrawTrace(page);
+    if (trace.semanticDeltas.length > 0) {
+      return { moves: move + 1, trace };
+    }
+  }
+  throw new Error(`Neovim did not report a semantic viewport scroll after ${String(maximumMoves)} ${key} inputs`);
+}
+
+async function firstVisibleBufferLine(page: Page): Promise<number> {
+  const text = await page.getByTestId("screen-reader-grid").textContent();
+  const line = text?.match(/line (\d{3})/)?.[1];
+  if (line === undefined) {
+    throw new Error("The accessibility mirror has no visible buffer line");
+  }
+  return Number(line);
 }
 
 async function runNvimCommand(page: Page, command: string, marker: string): Promise<void> {
@@ -328,6 +433,86 @@ test("animates a real Neovim grid scroll with deterministic spring frames", asyn
   expect(finalProbeBand.count).toBeGreaterThan(100);
   const expectedFinalProbeY = Math.round(19 * 20 * finalProbeBand.pixelRatio);
   expect(Math.abs((finalProbeBand.minY ?? 0) - expectedFinalProbeY)).toBeLessThanOrEqual(2);
+});
+
+test("starts cursor-follow scrolling before the cursor reaches the window edge", async ({ page }) => {
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+
+  const size = await page.locator("#size-label").textContent();
+  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  expect(rows).toBeGreaterThan(10);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  const animationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  const result = await moveUntilSemanticScroll(page, "ArrowDown", rows);
+  expect(rows - result.moves).toBeGreaterThanOrEqual(5);
+  expect(result.trace.semanticDeltas).toEqual([1]);
+  expect(result.trace.gridScrollObserved).toBe(true);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
+  await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toMatch(/^line 002/);
+});
+
+test("animates configured full-repaint cursor scrolling from semantic viewport deltas", async ({ page }) => {
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+  await runNvimCommand(page, "set scrolloff=8 relativenumber cursorline", "cursorline");
+  await page.keyboard.type("100Gzz");
+  await page.clock.runFor(1_200);
+  await expect(page.getByTestId("nvim-scroll-layer")).toHaveAttribute("data-scroll-state", "idle");
+  await runNvimCommand(
+    page,
+    "lua local g=vim.api.nvim_create_augroup('browser-scroll-e2e',{clear=true}); vim.api.nvim_create_autocmd('CursorMoved',{group=g,callback=function() vim.wo.cursorlineopt='number'; vim.schedule(function() vim.wo.cursorlineopt='both' end) end})",
+    "browser-scroll-e2e",
+  );
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const initialAnimationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const topBeforeDown = await firstVisibleBufferLine(page);
+  const downResult = await moveUntilSemanticScroll(page, "ArrowDown", 15);
+
+  expect(downResult.trace.semanticDeltas).toEqual([1]);
+  expect(downResult.trace.gridScrollObserved).toBe(false);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "1");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 1));
+  expect(await firstVisibleBufferLine(page)).toBe(topBeforeDown + 1);
+  await page.clock.runFor(20);
+  const downwardFrame = await scrollLayerPixels(page);
+  expect(downwardFrame.offset).toBeLessThan(0);
+  expect(downwardFrame.offset).toBeGreaterThan(-1);
+
+  await page.clock.runFor(100);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  expect((await scrollLayerPixels(page)).frameCount).toBeGreaterThan(1);
+  await page.clock.runFor(1_200);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+
+  const topBeforeUp = await firstVisibleBufferLine(page);
+  const upResult = await moveUntilSemanticScroll(page, "ArrowUp", 20);
+  expect(upResult.trace.semanticDeltas).toEqual([-1]);
+  expect(upResult.trace.gridScrollObserved).toBe(false);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "-1");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 2));
+  expect(await firstVisibleBufferLine(page)).toBe(topBeforeUp - 1);
+  await page.clock.runFor(20);
+  const upwardFrame = await scrollLayerPixels(page);
+  expect(upwardFrame.offset).toBeGreaterThan(0);
+  expect(upwardFrame.offset).toBeLessThan(1);
 });
 
 test("keeps the cursor synchronized across an interrupted Neovim scroll", async ({ page }) => {
