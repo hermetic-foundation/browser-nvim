@@ -33,6 +33,7 @@ export interface NvimSessionOptions {
 
 const DEFAULT_CLOSE_GRACE_PERIOD_MS = 750;
 const DEFAULT_TERMINATE_GRACE_PERIOD_MS = 750;
+const BROWSER_NVIM_PREINIT_COMMAND = "let g:browser_nvim = v:true | setglobal scrolloff=5";
 const INPUT_RETRY_DELAY_MS = 1;
 const MAX_CONSECUTIVE_INPUT_STALLS = 100;
 const MAX_QUEUED_CLIENT_MESSAGES = 512;
@@ -173,7 +174,11 @@ export class NvimSession {
   public constructor(socket: WebSocket, options: NvimSessionOptions) {
     this.socket = socket;
     const spawnProcess = options.spawnProcess ?? defaultSpawn;
-    this.process = spawnProcess(options.executable, ["--embed", ...options.arguments], options.cwd);
+    this.process = spawnProcess(
+      options.executable,
+      ["--embed", "--cmd", BROWSER_NVIM_PREINIT_COMMAND, ...options.arguments],
+      options.cwd,
+    );
     this.rpc = new NvimRpcClient(this.process);
     this.closeGracePeriodMs = options.closeGracePeriodMs ?? DEFAULT_CLOSE_GRACE_PERIOD_MS;
     this.terminateGracePeriodMs = options.terminateGracePeriodMs ?? DEFAULT_TERMINATE_GRACE_PERIOD_MS;

@@ -43,6 +43,12 @@ accessibility mirror on the newest authoritative redraw. It snaps directly to
 that redraw for reduced motion, resizes, unsupported horizontal copies, and
 structurally incompatible updates.
 
+Sessions start with `scrolloff=5`, so cursor-follow scrolling begins five lines
+before the top or bottom edge instead of waiting for the cursor to reach it.
+This is an override-friendly default: a user's Neovim configuration or a later
+command-line argument can set another value. The bridge also defines
+`g:browser_nvim` before startup files load so configuration can detect this UI.
+
 This is a visual transition for the single composed `ext_linegrid`: Neovim may
 also use `grid_scroll` for non-viewport cell copies. Exact window-semantic
 parity with Neovide would require a future `ext_multigrid` renderer consuming

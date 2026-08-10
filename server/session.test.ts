@@ -105,13 +105,30 @@ describe("Neovim session internals", () => {
     vi.useFakeTimers();
     try {
       const fake = createFakeProcess();
+      const spawned: { executable?: string; arguments?: readonly string[]; cwd?: string } = {};
       const session = new NvimSession(createFakeSocket(), {
         executable: "nvim",
         arguments: ["--clean"],
         cwd: "/tmp",
         closeGracePeriodMs: 10,
         terminateGracePeriodMs: 20,
-        spawnProcess: () => fake.child,
+        spawnProcess: (executable, arguments_, cwd) => {
+          spawned.executable = executable;
+          spawned.arguments = arguments_;
+          spawned.cwd = cwd;
+          return fake.child;
+        },
+      });
+
+      expect(spawned).toEqual({
+        executable: "nvim",
+        arguments: [
+          "--embed",
+          "--cmd",
+          "let g:browser_nvim = v:true | setglobal scrolloff=5",
+          "--clean",
+        ],
+        cwd: "/tmp",
       });
 
       const closed = session.close();
