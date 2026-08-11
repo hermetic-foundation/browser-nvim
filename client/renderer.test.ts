@@ -22,6 +22,8 @@ type DrawOperation =
     };
 
 function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
+  let translation = { x: 0, y: 0 };
+  const translations: Array<{ x: number; y: number }> = [];
   const context = {
     fillStyle: "#000000",
     font: "",
@@ -32,10 +34,23 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
     clearRect(): void {},
     clip(): void {},
     fillRect(x: number, y: number, width: number, height: number): void {
-      operations.push({ kind: "fillRect", fillStyle: String(context.fillStyle), x, y, width, height });
+      operations.push({
+        kind: "fillRect",
+        fillStyle: String(context.fillStyle),
+        x: x + translation.x,
+        y: y + translation.y,
+        width,
+        height,
+      });
     },
     fillText(text: string, x: number, y: number): void {
-      operations.push({ kind: "fillText", fillStyle: String(context.fillStyle), text, x, y });
+      operations.push({
+        kind: "fillText",
+        fillStyle: String(context.fillStyle),
+        text,
+        x: x + translation.x,
+        y: y + translation.y,
+      });
     },
     lineTo(): void {},
     measureText(): TextMetrics {
@@ -43,11 +58,20 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
     },
     moveTo(): void {},
     rect(): void {},
-    restore(): void {},
-    save(): void {},
+    restore(): void {
+      translation = translations.pop() ?? { x: 0, y: 0 };
+    },
+    save(): void {
+      translations.push({ ...translation });
+    },
     setLineDash(): void {},
-    setTransform(): void {},
+    setTransform(): void {
+      translation = { x: 0, y: 0 };
+    },
     stroke(): void {},
+    translate(x: number, y: number): void {
+      translation = { x: translation.x + x, y: translation.y + y };
+    },
   };
   const canvas = {
     dataset: {},
@@ -197,6 +221,42 @@ describe("canvas renderer helpers", () => {
     expect(operations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
     expect(cursorOperations.filter((operation) => operation.kind === "fillRect")).toHaveLength(1);
     expect(cursorOperations.filter((operation) => operation.kind === "fillText" && operation.text === "A")).toHaveLength(1);
+  });
+
+  it("composes placed multigrid windows and positions their cursor in root coordinates", () => {
+    const { cursorOperations, operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 10, 5], [2, 3, 2]],
+      ["grid_line", [2, 0, 0, [["A", 0], ["B", 0], ["C", 0]], false]],
+      ["win_pos", [2, 1000, 1, 2, 3, 2]],
+      ["grid_cursor_goto", [2, 0, 1]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(100, 100, 1);
+    operations.length = 0;
+    cursorOperations.length = 0;
+
+    renderer.render(state);
+
+    expect(
+      operations
+        .filter((operation) => operation.kind === "fillText")
+        .map((operation) =>
+          operation.kind === "fillText"
+            ? { text: operation.text, x: operation.x, y: operation.y }
+            : null,
+        ),
+    ).toEqual([
+      { text: "A", x: 20, y: 23 },
+      { text: "B", x: 30, y: 23 },
+      { text: "C", x: 40, y: 23 },
+    ]);
+    expect(cursorOperations.find((operation) => operation.kind === "fillRect")).toMatchObject({
+      kind: "fillRect",
+      x: 30,
+      y: 20,
+    });
   });
 
   it("repaints only damaged primary-grid cells after the initial frame", () => {

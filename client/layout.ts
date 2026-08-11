@@ -1,0 +1,116 @@
+import {
+  PRIMARY_GRID_ID,
+  type GridPlacement,
+  type GridViewportMargins,
+  type NvimUiSnapshot,
+} from "./grid";
+
+export interface ResolvedGridLayout {
+  readonly grid: number;
+  readonly kind: "root" | GridPlacement["kind"];
+  readonly row: number;
+  readonly column: number;
+  readonly width: number;
+  readonly height: number;
+  readonly zIndex: number;
+  readonly margins: GridViewportMargins;
+}
+
+export interface ScreenGridPoint {
+  readonly row: number;
+  readonly column: number;
+}
+
+const ROOT_MARGINS: GridViewportMargins = Object.freeze({ top: 0, bottom: 0, left: 0, right: 0 });
+
+/** Resolves multigrid anchors into root-grid coordinates and returns back-to-front draw order. */
+export function resolveGridLayouts(snapshot: NvimUiSnapshot): readonly ResolvedGridLayout[] {
+  const resolved = new Map<number, ResolvedGridLayout>();
+  const resolving = new Set<number>();
+  const root = snapshot.grids.get(PRIMARY_GRID_ID);
+  if (root !== undefined) {
+    resolved.set(PRIMARY_GRID_ID, {
+      grid: PRIMARY_GRID_ID,
+      kind: "root",
+      row: 0,
+      column: 0,
+      width: root.width,
+      height: root.height,
+      zIndex: -1,
+      margins: ROOT_MARGINS,
+    });
+  }
+
+  const resolve = (gridId: number): ResolvedGridLayout | null => {
+    const prior = resolved.get(gridId);
+    if (prior !== undefined) {
+      return prior;
+    }
+    if (resolving.has(gridId)) {
+      return null;
+    }
+    const grid = snapshot.grids.get(gridId);
+    const placement = snapshot.placements.get(gridId);
+    if (grid === undefined || placement === undefined || placement.hidden || placement.kind === "external") {
+      return null;
+    }
+
+    resolving.add(gridId);
+    let row: number;
+    let column: number;
+    let zIndex: number;
+    if (placement.kind === "window") {
+      row = placement.row;
+      column = placement.column;
+      zIndex = 0;
+    } else if (placement.kind === "message") {
+      row = placement.row;
+      column = 0;
+      zIndex = 200;
+    } else {
+      const anchor = resolve(placement.anchorGrid);
+      if (anchor === null) {
+        resolving.delete(gridId);
+        return null;
+      }
+      row = anchor.row + placement.anchorRow - (placement.anchor.startsWith("S") ? grid.height : 0);
+      column =
+        anchor.column + placement.anchorColumn - (placement.anchor.endsWith("E") ? grid.width : 0);
+      zIndex = placement.zIndex;
+    }
+    const layout: ResolvedGridLayout = {
+      grid: gridId,
+      kind: placement.kind,
+      row,
+      column,
+      width: grid.width,
+      height: grid.height,
+      zIndex,
+      margins: placement.margins,
+    };
+    resolving.delete(gridId);
+    resolved.set(gridId, layout);
+    return layout;
+  };
+
+  for (const gridId of snapshot.placements.keys()) {
+    resolve(gridId);
+  }
+
+  return [...resolved.values()].sort(
+    (left, right) =>
+      left.zIndex - right.zIndex ||
+      (left.kind === "root" ? -1 : 0) - (right.kind === "root" ? -1 : 0) ||
+      left.grid - right.grid,
+  );
+}
+
+export function screenGridPoint(
+  layouts: readonly ResolvedGridLayout[],
+  grid: number,
+  row: number,
+  column: number,
+): ScreenGridPoint | null {
+  const layout = layouts.find((candidate) => candidate.grid === grid);
+  return layout === undefined ? null : { row: layout.row + row, column: layout.column + column };
+}

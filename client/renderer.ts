@@ -1,6 +1,7 @@
 import { MAX_GRID_COLUMNS, MAX_GRID_ROWS, MIN_GRID_COLUMNS, MIN_GRID_ROWS } from "../shared/protocol";
 import type { GridCell, GridRowSnapshot, NvimUiSnapshot, ResolvedHighlight } from "./grid";
 import { NvimGridState, PRIMARY_GRID_ID } from "./grid";
+import { resolveGridLayouts, screenGridPoint, type ResolvedGridLayout } from "./layout";
 
 const FONT_SIZE = 14;
 const LINE_HEIGHT = 20;
@@ -348,7 +349,10 @@ export class CanvasGridRenderer {
     const defaultBackground = snapshot.defaultColors?.background ?? FALLBACK_BACKGROUND;
     const context = this.context;
     const grid = snapshot.primaryGrid;
+    const layouts = resolveGridLayouts(snapshot);
+    const multigrid = snapshot.placements.size > 0;
     const fullRender =
+      multigrid ||
       dirtyRegions === null ||
       !this.hasRenderedGrid ||
       this.renderedGridWidth !== (grid?.width ?? null) ||
@@ -363,7 +367,23 @@ export class CanvasGridRenderer {
       context.fillRect(0, 0, this.viewportWidth, this.viewportHeight);
     }
 
-    if (grid !== null) {
+    if (multigrid) {
+      for (const layout of layouts) {
+        const placedGrid = snapshot.grids.get(layout.grid);
+        if (placedGrid === undefined) {
+          continue;
+        }
+        const region = { top: 0, bottom: placedGrid.height, left: 0, right: placedGrid.width };
+        context.save();
+        context.translate(layout.column * this.cellWidth, layout.row * LINE_HEIGHT);
+        this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
+        this.drawGridRegionContents(context, state, placedGrid.rows, region, defaultForeground);
+        context.restore();
+      }
+      if (this.cursorContext === null) {
+        this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
+      }
+    } else if (grid !== null) {
       this.columns = grid.width;
       this.rows = grid.height;
       context.beginPath();
@@ -379,7 +399,7 @@ export class CanvasGridRenderer {
         this.drawGridRegionContents(context, state, grid.rows, region, defaultForeground);
       }
       if (this.cursorContext === null) {
-        this.drawCursor(context, state, snapshot, defaultForeground, defaultBackground);
+        this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
       }
     }
     context.restore();
@@ -388,11 +408,18 @@ export class CanvasGridRenderer {
     this.renderedGridHeight = grid?.height ?? null;
     this.renderedDefaultForeground = defaultForeground;
     this.renderedDefaultBackground = defaultBackground;
-    this.canvas.dataset.cursorRow = String(
-      snapshot.cursor?.grid === PRIMARY_GRID_ID ? snapshot.cursor.row : -1,
-    );
+    const cursorPoint =
+      snapshot.cursor === null
+        ? null
+        : screenGridPoint(
+            layouts,
+            snapshot.cursor.grid,
+            snapshot.cursor.row,
+            snapshot.cursor.column,
+          );
+    this.canvas.dataset.cursorRow = String(cursorPoint?.row ?? -1);
     this.canvas.dataset.physicalLineHeight = String(LINE_HEIGHT * this.pixelRatio);
-    this.renderCursorLayer(state, snapshot, defaultForeground, defaultBackground);
+    this.renderCursorLayer(state, snapshot, layouts, defaultForeground, defaultBackground);
     return snapshot;
   }
 
@@ -573,12 +600,14 @@ export class CanvasGridRenderer {
     context: CanvasRenderingContext2D,
     state: NvimGridState,
     snapshot: NvimUiSnapshot,
+    layouts: readonly ResolvedGridLayout[],
     defaultForeground: number,
     defaultBackground: number,
   ): void {
     const cursor = snapshot.cursor;
-    const grid = snapshot.primaryGrid;
-    if (!this.focused || !snapshot.cursorVisible || cursor?.grid !== PRIMARY_GRID_ID || grid === null) {
+    const grid = cursor === null ? undefined : snapshot.grids.get(cursor.grid);
+    const layout = cursor === null ? undefined : layouts.find((candidate) => candidate.grid === cursor.grid);
+    if (!this.focused || !snapshot.cursorVisible || cursor === null || grid === undefined || layout === undefined) {
       return;
     }
     const row = grid.rows[cursor.row];
@@ -599,9 +628,18 @@ export class CanvasGridRenderer {
     );
     const cursorHighlight = mode?.attrId === undefined || mode.attrId === 0 ? null : state.resolveHighlight(mode.attrId);
     const cursorColor = cursorHighlight?.background ?? cellForeground;
-    const x = cursor.column * this.cellWidth;
-    const y = cursor.row * LINE_HEIGHT;
+    const x = (layout.column + cursor.column) * this.cellWidth;
+    const y = (layout.row + cursor.row) * LINE_HEIGHT;
 
+    context.save();
+    context.beginPath();
+    context.rect(
+      layout.column * this.cellWidth,
+      layout.row * LINE_HEIGHT,
+      layout.width * this.cellWidth,
+      layout.height * LINE_HEIGHT,
+    );
+    context.clip();
     context.fillStyle = colorToCss(cursorColor, defaultForeground);
     if (shape === "vertical") {
       context.fillRect(x, y, Math.max(1, (this.cellWidth * percentage) / 100), LINE_HEIGHT);
@@ -615,11 +653,13 @@ export class CanvasGridRenderer {
         this.drawGlyph(context, cell.text, x, y, inverseForeground, cellHighlight);
       }
     }
+    context.restore();
   }
 
   private renderCursorLayer(
     state: NvimGridState,
     snapshot: NvimUiSnapshot,
+    layouts: readonly ResolvedGridLayout[],
     defaultForeground: number,
     defaultBackground: number,
   ): void {
@@ -635,18 +675,7 @@ export class CanvasGridRenderer {
     context.restore();
     context.save();
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-    const grid = snapshot.primaryGrid;
-    if (grid !== null) {
-      context.beginPath();
-      context.rect(
-        0,
-        0,
-        Math.min(this.viewportWidth, grid.width * this.cellWidth),
-        Math.min(this.viewportHeight, grid.height * LINE_HEIGHT),
-      );
-      context.clip();
-      this.drawCursor(context, state, snapshot, defaultForeground, defaultBackground);
-    }
+    this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
     context.restore();
   }
 }
