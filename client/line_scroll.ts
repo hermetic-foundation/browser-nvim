@@ -1,0 +1,266 @@
+import type { NvimUiSnapshot } from "./grid";
+import type { ResolvedGridLayout } from "./layout";
+import { RenderedLineRing, type AnimatedLineView } from "./line_history";
+import { advanceCriticalSpring, DEFAULT_SCROLL_ANIMATION_DURATION_MS } from "./scroll";
+
+const SETTLE_POSITION_EPSILON = 0.01;
+const SETTLE_VELOCITY_EPSILON = 0.1;
+const MAX_FRAME_DELTA_SECONDS = 0.1;
+const MINIMUM_MAXIMUM_LAG_ROWS = 4;
+const MAXIMUM_MAXIMUM_LAG_ROWS = 32;
+
+interface AnimationDriver {
+  readonly now: () => number;
+  readonly requestFrame: (callback: FrameRequestCallback) => number;
+  readonly cancelFrame: (handle: number) => void;
+}
+
+interface WindowLineState {
+  readonly grid: number;
+  readonly history: RenderedLineRing;
+  position: number;
+  velocity: number;
+}
+
+const DEFAULT_DRIVER: AnimationDriver = {
+  now: () => performance.now(),
+  requestFrame: (callback) => requestAnimationFrame(callback),
+  cancelFrame: (handle) => cancelAnimationFrame(handle),
+};
+
+function integer(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function maximumLagForHeight(height: number): number {
+  return Math.max(
+    MINIMUM_MAXIMUM_LAG_ROWS,
+    Math.min(MAXIMUM_MAXIMUM_LAG_ROWS, Math.ceil(height / 2)),
+  );
+}
+
+/** Extracts one semantic delta per multigrid window, falling back to exact full-inner-grid copies. */
+export function multigridScrollDeltas(
+  events: readonly unknown[],
+  layouts: readonly ResolvedGridLayout[],
+): ReadonlyMap<number, number> {
+  const semantic = new Map<number, number>();
+  const exact = new Map<number, number>();
+  const layoutsByGrid = new Map(layouts.map((layout) => [layout.grid, layout]));
+
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent) || typeof rawEvent[0] !== "string") {
+      continue;
+    }
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters)) {
+        continue;
+      }
+      if (rawEvent[0] === "win_viewport") {
+        const grid = parameters[0];
+        const delta = parameters[7];
+        if (integer(grid) && integer(delta) && delta !== 0 && layoutsByGrid.has(grid)) {
+          semantic.set(grid, (semantic.get(grid) ?? 0) + delta);
+        }
+      } else if (rawEvent[0] === "grid_scroll") {
+        const [grid, top, bottom, left, right, rows, columns] = parameters;
+        const layout = integer(grid) ? layoutsByGrid.get(grid) : undefined;
+        if (
+          layout !== undefined &&
+          integer(top) &&
+          integer(bottom) &&
+          integer(left) &&
+          integer(right) &&
+          integer(rows) &&
+          columns === 0 &&
+          rows !== 0 &&
+          top === layout.margins.top &&
+          bottom === layout.height - layout.margins.bottom &&
+          left === layout.margins.left &&
+          right === layout.width - layout.margins.right
+        ) {
+          exact.set(grid, (exact.get(grid) ?? 0) + rows);
+        }
+      }
+    }
+  }
+
+  for (const [grid, delta] of exact) {
+    if (!semantic.has(grid)) {
+      semantic.set(grid, delta);
+    }
+  }
+  return semantic;
+}
+
+/** Coordinates bounded per-window row history with one shared animation clock. */
+export class LineScrollAnimator {
+  private readonly states = new Map<number, WindowLineState>();
+  private readonly driver: AnimationDriver;
+  private frameHandle: number | null = null;
+  private lastTimestamp = 0;
+  private reducedMotion = false;
+
+  public constructor(
+    private readonly onFrame: () => void,
+    driver: AnimationDriver = DEFAULT_DRIVER,
+  ) {
+    this.driver = driver;
+  }
+
+  public synchronize(
+    snapshot: NvimUiSnapshot,
+    events: readonly unknown[],
+    layouts: readonly ResolvedGridLayout[],
+  ): void {
+    const deltas = multigridScrollDeltas(events, layouts);
+    const live = new Set<number>();
+
+    for (const layout of layouts) {
+      if (layout.kind === "root" || layout.kind === "external") {
+        continue;
+      }
+      const grid = snapshot.grids.get(layout.grid);
+      if (grid === undefined) {
+        continue;
+      }
+      const top = layout.margins.top;
+      const bottom = grid.height - layout.margins.bottom;
+      const rows = grid.rows.slice(top, bottom);
+      if (rows.length === 0) {
+        continue;
+      }
+      live.add(layout.grid);
+      const maximumLag = maximumLagForHeight(rows.length);
+      let state = this.states.get(layout.grid);
+      if (
+        state === undefined ||
+        state.history.viewportHeight !== rows.length ||
+        state.history.maximumLag !== maximumLag
+      ) {
+        const history = new RenderedLineRing(rows.length, maximumLag);
+        history.reset(rows);
+        state = { grid: layout.grid, history, position: 0, velocity: 0 };
+        this.states.set(layout.grid, state);
+      } else {
+        const delta = deltas.get(layout.grid) ?? 0;
+        const result = state.history.sync(rows, delta);
+        if (result.reset || this.reducedMotion) {
+          state.position = 0;
+          state.velocity = 0;
+        } else if (delta !== 0) {
+          state.position = Math.max(
+            -state.history.maximumLag,
+            Math.min(state.history.maximumLag, state.position - result.retainedDelta),
+          );
+        }
+      }
+    }
+
+    for (const grid of this.states.keys()) {
+      if (!live.has(grid)) {
+        this.states.delete(grid);
+      }
+    }
+    if (this.hasMotion()) {
+      this.startFrameClock();
+    } else {
+      this.stopFrameClock();
+    }
+  }
+
+  public views(): ReadonlyMap<number, AnimatedLineView> {
+    const views = new Map<number, AnimatedLineView>();
+    for (const state of this.states.values()) {
+      if (state.position !== 0) {
+        views.set(state.grid, {
+          position: state.position,
+          rows: state.history.visibleRows(state.position),
+        });
+      }
+    }
+    return views;
+  }
+
+  public viewportOffsetRows(grid: number): number {
+    return -(this.states.get(grid)?.position ?? 0);
+  }
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+    if (reduced) {
+      this.snap();
+    }
+  }
+
+  public snap(): void {
+    for (const state of this.states.values()) {
+      state.position = 0;
+      state.velocity = 0;
+    }
+    this.stopFrameClock();
+    this.onFrame();
+  }
+
+  public reset(): void {
+    this.states.clear();
+    this.stopFrameClock();
+    this.onFrame();
+  }
+
+  private hasMotion(): boolean {
+    return [...this.states.values()].some(
+      (state) =>
+        Math.abs(state.position) > SETTLE_POSITION_EPSILON ||
+        Math.abs(state.velocity) > SETTLE_VELOCITY_EPSILON,
+    );
+  }
+
+  private startFrameClock(): void {
+    if (this.frameHandle !== null) {
+      return;
+    }
+    this.lastTimestamp = this.driver.now();
+    this.frameHandle = this.driver.requestFrame((timestamp) => this.step(timestamp));
+  }
+
+  private stopFrameClock(): void {
+    if (this.frameHandle !== null) {
+      this.driver.cancelFrame(this.frameHandle);
+      this.frameHandle = null;
+    }
+  }
+
+  private step(timestamp: number): void {
+    this.frameHandle = null;
+    const deltaSeconds = Math.min(
+      MAX_FRAME_DELTA_SECONDS,
+      Math.max(0, (timestamp - this.lastTimestamp) / 1_000),
+    );
+    this.lastTimestamp = timestamp;
+    for (const state of this.states.values()) {
+      const distance = Math.abs(state.position);
+      const catchUpFactor = Math.min(2.5, 1 + distance / 4);
+      const next = advanceCriticalSpring(
+        state,
+        0,
+        deltaSeconds,
+        DEFAULT_SCROLL_ANIMATION_DURATION_MS / catchUpFactor,
+      );
+      state.position = next.position;
+      state.velocity = next.velocity;
+      if (
+        Math.abs(state.position) <= SETTLE_POSITION_EPSILON &&
+        Math.abs(state.velocity) <= SETTLE_VELOCITY_EPSILON
+      ) {
+        state.position = 0;
+        state.velocity = 0;
+      }
+    }
+    this.onFrame();
+    if (this.hasMotion()) {
+      this.frameHandle = this.driver.requestFrame((nextTimestamp) => this.step(nextTimestamp));
+    }
+  }
+}

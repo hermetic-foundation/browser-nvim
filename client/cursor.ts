@@ -14,7 +14,7 @@ interface AnimationDriver {
   readonly cancelFrame: (handle: number) => void;
 }
 
-interface CursorPoint {
+export interface CursorPoint {
   readonly column: number;
   readonly row: number;
 }
@@ -83,8 +83,13 @@ export class CanvasCursorAnimator {
   }
 
   /** Retargets after the cursor bitmap has been painted at Neovim's authoritative cell. */
-  public commit(metrics: RendererMetrics, cursor: GridCursor | null, viewportOffsetRows: number): void {
-    const base = primaryPoint(cursor);
+  public commit(
+    metrics: RendererMetrics,
+    cursor: GridCursor | null,
+    viewportOffsetRows: number,
+    screenPoint?: CursorPoint | null,
+  ): void {
+    const base = screenPoint === undefined ? primaryPoint(cursor) : screenPoint;
     this.metrics = metrics;
     if (base === null || !Number.isFinite(viewportOffsetRows)) {
       this.clear();

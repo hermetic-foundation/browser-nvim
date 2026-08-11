@@ -10,6 +10,11 @@ export interface LineHistorySyncResult {
   readonly retainedDelta: number;
 }
 
+export interface AnimatedLineView {
+  readonly position: number;
+  readonly rows: readonly (GridRowSnapshot | null)[];
+}
+
 function modulo(value: number, divisor: number): number {
   return ((value % divisor) + divisor) % divisor;
 }
@@ -73,7 +78,7 @@ export class RenderedLineRing {
     const retainedDelta = Math.max(-this.maximumLag, Math.min(this.maximumLag, scrollDelta));
     if (retainedDelta !== scrollDelta) {
       this.reset(rows);
-      return { reset: true, retainedDelta };
+      return { reset: true, retainedDelta: 0 };
     }
     this.baseIndex += scrollDelta;
     this.storeCurrentRows(rows);

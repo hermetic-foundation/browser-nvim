@@ -259,6 +259,52 @@ describe("canvas renderer helpers", () => {
     });
   });
 
+  it("draws synchronized historical rows from one shared fractional pixel offset", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
+      ["grid_resize", [1, 10, 3], [2, 1, 3]],
+      ["grid_line", [2, 0, 0, [["B"]], false], [2, 1, 0, [["C"]], false], [2, 2, 0, [["D"]], false]],
+      ["win_pos", [2, 1000, 0, 2, 1, 3]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(100, 60, 1);
+    operations.length = 0;
+
+    renderer.render(
+      state,
+      null,
+      new Map([
+        [
+          2,
+          {
+            position: -0.5,
+            rows: ["A", "B", "C", "D"].map((text) => ({
+              cells: [{ text, highlightId: 0, continuation: false }],
+              wrap: false,
+            })),
+          },
+        ],
+      ]),
+    );
+
+    expect(
+      operations
+        .filter((operation) => operation.kind === "fillText")
+        .slice(-4)
+        .map((operation) =>
+          operation.kind === "fillText"
+            ? { text: operation.text, x: operation.x, y: operation.y }
+            : null,
+        ),
+    ).toEqual([
+      { text: "A", x: 20, y: -7 },
+      { text: "B", x: 20, y: 13 },
+      { text: "C", x: 20, y: 33 },
+      { text: "D", x: 20, y: 53 },
+    ]);
+  });
+
   it("repaints only damaged primary-grid cells after the initial frame", () => {
     const { operations, renderer } = recordingRenderer(true);
     const state = gridState([

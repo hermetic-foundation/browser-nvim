@@ -4,6 +4,8 @@ import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
 import { CanvasCursorDecorationAnimator, hasPrimaryCursorRowMove } from "./decoration";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
+import { resolveGridLayouts, screenGridPoint } from "./layout";
+import { LineScrollAnimator } from "./line_scroll";
 import {
   CompositionInput,
   formatMouseModifiers,
@@ -47,6 +49,16 @@ const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
 const scrollTracker = new RedrawScrollTracker();
 const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
+const lineScrollAnimator = new LineScrollAnimator(() => {
+  const cursor = gridState.cursor;
+  if (cursor !== null) {
+    cursorAnimator.shiftViewport(
+      lineScrollAnimator.viewportOffsetRows(cursor.grid),
+      renderer.metrics,
+    );
+  }
+  scheduleRender();
+});
 const cursorDecorationAnimator = new CanvasCursorDecorationAnimator(canvas, cursorDecorationCanvas);
 const scrollAnimator = new CanvasScrollAnimator(canvas, scrollCanvas, (rows, metrics, scroll) =>
   cursorAnimator.shiftViewport(rows, metrics, scroll),
@@ -88,11 +100,20 @@ function sendWhenReady(action: (activeConnection: NvimConnection) => void): void
 
 function positionInput(snapshot: NvimUiSnapshot): void {
   const cursor = snapshot.cursor;
-  if (cursor?.grid !== PRIMARY_GRID_ID) {
+  if (cursor === null) {
     return;
   }
   const metrics = renderer.metrics;
-  input.style.transform = `translate(${String(cursor.column * metrics.cellWidth)}px, ${String(cursor.row * metrics.lineHeight)}px)`;
+  const point = screenGridPoint(
+    resolveGridLayouts(snapshot),
+    cursor.grid,
+    cursor.row,
+    cursor.column,
+  );
+  if (point === null) {
+    return;
+  }
+  input.style.transform = `translate(${String(point.column * metrics.cellWidth)}px, ${String(point.row * metrics.lineHeight)}px)`;
 }
 
 function publishSnapshot(snapshot: NvimUiSnapshot): void {
@@ -116,7 +137,8 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
 
 function render(): void {
   renderFrame = null;
-  const snapshot = renderer.render(gridState, pendingRenderRegions);
+  const snapshot = renderer.render(gridState, pendingRenderRegions, lineScrollAnimator.views());
+  const multigrid = snapshot.placements.size > 0;
   const cursorDecorationRegions = scrollAnimator.pendingCursorDecorationRegions;
   const scrollDestination =
     cursorDecorationRegions.length === 0
@@ -124,12 +146,29 @@ function render(): void {
       : renderer.captureScrollSource(gridState, cursorDecorationRegions);
   pendingRenderRegions = [];
   lastRenderedRevision = snapshot.revision;
-  cursorDecorationAnimator.commit();
-  scrollAnimator.commit(renderer.metrics, scrollDestination);
+  if (multigrid) {
+    cursorDecorationAnimator.cancel();
+    scrollAnimator.cancel();
+  } else {
+    cursorDecorationAnimator.commit();
+    scrollAnimator.commit(renderer.metrics, scrollDestination);
+  }
+  const cursorPoint =
+    snapshot.cursor === null
+      ? null
+      : screenGridPoint(
+          resolveGridLayouts(snapshot),
+          snapshot.cursor.grid,
+          snapshot.cursor.row,
+          snapshot.cursor.column,
+        );
   cursorAnimator.commit(
     renderer.metrics,
     snapshot.cursor,
-    scrollAnimator.cursorViewportOffsetRows(snapshot.cursor),
+    multigrid
+      ? lineScrollAnimator.viewportOffsetRows(snapshot.cursor?.grid ?? PRIMARY_GRID_ID)
+      : scrollAnimator.cursorViewportOffsetRows(snapshot.cursor),
+    cursorPoint,
   );
   publishSnapshot(snapshot);
 }
@@ -154,6 +193,7 @@ function updateViewport(): GridDimensions {
   cursorDecorationAnimator.resize();
   scrollAnimator.resize();
   cursorAnimator.resize();
+  lineScrollAnimator.snap();
   sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
   scheduleRender();
 
@@ -354,17 +394,20 @@ const resizeObserver = new ResizeObserver(scheduleResize);
 resizeObserver.observe(frame);
 
 scrollAnimator.setReducedMotion(reducedMotion.matches);
+lineScrollAnimator.setReducedMotion(reducedMotion.matches);
 cursorAnimator.setReducedMotion(reducedMotion.matches);
 cursorDecorationAnimator.setReducedMotion(reducedMotion.matches);
 reducedMotion.addEventListener("change", (event) => {
   cursorDecorationAnimator.setReducedMotion(event.matches);
   scrollAnimator.setReducedMotion(event.matches);
+  lineScrollAnimator.setReducedMotion(event.matches);
   cursorAnimator.setReducedMotion(event.matches);
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     cursorDecorationAnimator.cancel();
     scrollAnimator.cancel();
+    lineScrollAnimator.snap();
     cursorAnimator.cancel();
   }
 });
@@ -428,6 +471,14 @@ async function start(): Promise<void> {
           }
         }
         gridState.applyRedraw(events);
+        const snapshot = gridState.snapshot();
+        if (snapshot.placements.size > 0) {
+          lineScrollAnimator.synchronize(snapshot, events, resolveGridLayouts(snapshot));
+          cursorDecorationAnimator.cancel();
+          scrollAnimator.cancel();
+          pendingRenderRegions = null;
+          continue;
+        }
         const renderDamage = redrawRenderDamage(events);
         if (scrollDecision.cancelAnimation || renderDamage.forceFullRender) {
           pendingRenderRegions = null;
@@ -459,6 +510,7 @@ async function start(): Promise<void> {
       scrollTracker.reset();
       cursorDecorationAnimator.cancel();
       scrollAnimator.cancel();
+      lineScrollAnimator.reset();
       cursorAnimator.cancel();
       setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
       overlay.dataset.state = "error";

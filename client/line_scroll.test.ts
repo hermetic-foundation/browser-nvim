@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+
+import { NvimGridState } from "./grid";
+import { resolveGridLayouts } from "./layout";
+import { LineScrollAnimator, multigridScrollDeltas } from "./line_scroll";
+
+class FakeAnimationDriver {
+  private callback: FrameRequestCallback | null = null;
+  private timestamp = 0;
+
+  public now = (): number => this.timestamp;
+
+  public requestFrame = (callback: FrameRequestCallback): number => {
+    this.callback = callback;
+    return 1;
+  };
+
+  public cancelFrame = (): void => {
+    this.callback = null;
+  };
+
+  public advance(milliseconds: number): void {
+    this.timestamp += milliseconds;
+    const callback = this.callback;
+    this.callback = null;
+    callback?.(this.timestamp);
+  }
+}
+
+function lineLabels(animator: LineScrollAnimator, grid: number): Array<string | null> {
+  return (
+    animator
+      .views()
+      .get(grid)
+      ?.rows.map((row) => row?.cells.map((cell) => cell.text).join("") ?? null) ?? []
+  );
+}
+
+describe("multigrid line scrolling", () => {
+  it("prefers semantic viewport deltas and accepts exact inner-grid copies", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 20, 10], [2, 10, 6]],
+      ["win_pos", [2, 1000, 1, 2, 10, 6]],
+      ["win_viewport_margins", [2, 1000, 1, 1, 0, 0]],
+      ["flush", []],
+    ]);
+    const layouts = resolveGridLayouts(state.snapshot());
+
+    expect(
+      multigridScrollDeltas(
+        [
+          ["grid_scroll", [2, 1, 5, 0, 10, 1, 0]],
+          ["win_viewport", [2, 1000, 5, 9, 6, 0, 100, 2]],
+          ["flush", []],
+        ],
+        layouts,
+      ),
+    ).toEqual(new Map([[2, 2]]));
+    expect(
+      multigridScrollDeltas([["grid_scroll", [2, 1, 5, 0, 10, -1, 0]]], layouts),
+    ).toEqual(new Map([[2, -1]]));
+    expect(
+      multigridScrollDeltas([["grid_scroll", [2, 0, 6, 0, 10, 1, 0]]], layouts),
+    ).toEqual(new Map());
+  });
+
+  it("synchronizes updated rows into an active retained-line animation", () => {
+    const driver = new FakeAnimationDriver();
+    let frames = 0;
+    const animator = new LineScrollAnimator(() => {
+      frames += 1;
+    }, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 3], [2, 1, 3]],
+      ["grid_line", [2, 0, 0, [["A", 0]], false], [2, 1, 0, [["B-old", 9]], false], [2, 2, 0, [["C", 0]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 3]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+
+    const scrollEvents = [
+      ["grid_scroll", [2, 0, 3, 0, 1, 1, 0]],
+      ["grid_line", [2, 0, 0, [["B-new", 0]], false], [2, 1, 0, [["C", 0]], false], [2, 2, 0, [["D", 0]], false]],
+      ["win_viewport", [2, 1000, 1, 4, 2, 0, 100, 1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(scrollEvents);
+    const snapshot = state.snapshot();
+    animator.synchronize(snapshot, scrollEvents, resolveGridLayouts(snapshot));
+
+    expect(animator.views().get(2)?.position).toBe(-1);
+    expect(lineLabels(animator, 2)).toEqual(["A", "B-new", "C", "D"]);
+    expect(animator.viewportOffsetRows(2)).toBe(1);
+
+    driver.advance(16);
+    expect(animator.views().get(2)?.position).toBeGreaterThan(-1);
+    expect(frames).toBe(1);
+  });
+
+  it("snaps all retained motion for reduced-motion users", () => {
+    const driver = new FakeAnimationDriver();
+    const animator = new LineScrollAnimator(() => undefined, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 3], [2, 1, 2]],
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 2]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+    const events = [
+      ["grid_line", [2, 0, 0, [["B"]], false], [2, 1, 0, [["C"]], false]],
+      ["win_viewport", [2, 1000, 1, 3, 2, 0, 10, 1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(events);
+    animator.synchronize(state.snapshot(), events, resolveGridLayouts(state.snapshot()));
+    expect(animator.views().size).toBe(1);
+
+    animator.setReducedMotion(true);
+
+    expect(animator.views().size).toBe(0);
+    expect(animator.viewportOffsetRows(2)).toBe(-0);
+  });
+});

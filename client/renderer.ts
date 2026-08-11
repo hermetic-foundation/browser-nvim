@@ -2,6 +2,7 @@ import { MAX_GRID_COLUMNS, MAX_GRID_ROWS, MIN_GRID_COLUMNS, MIN_GRID_ROWS } from
 import type { GridCell, GridRowSnapshot, NvimUiSnapshot, ResolvedHighlight } from "./grid";
 import { NvimGridState, PRIMARY_GRID_ID } from "./grid";
 import { resolveGridLayouts, screenGridPoint, type ResolvedGridLayout } from "./layout";
+import type { AnimatedLineView } from "./line_history";
 
 const FONT_SIZE = 14;
 const LINE_HEIGHT = 20;
@@ -343,6 +344,7 @@ export class CanvasGridRenderer {
   public render(
     state: NvimGridState,
     dirtyRegions: readonly GridRenderRegion[] | null = null,
+    animatedViews: ReadonlyMap<number, AnimatedLineView> = new Map(),
   ): NvimUiSnapshot {
     const snapshot = state.snapshot();
     const defaultForeground = snapshot.defaultColors?.foreground ?? FALLBACK_FOREGROUND;
@@ -378,6 +380,17 @@ export class CanvasGridRenderer {
         context.translate(layout.column * this.cellWidth, layout.row * LINE_HEIGHT);
         this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
         this.drawGridRegionContents(context, state, placedGrid.rows, region, defaultForeground);
+        const animatedView = animatedViews.get(layout.grid);
+        if (animatedView !== undefined) {
+          this.drawAnimatedGridRows(
+            context,
+            state,
+            layout,
+            animatedView,
+            defaultForeground,
+            defaultBackground,
+          );
+        }
         context.restore();
       }
       if (this.cursorContext === null) {
@@ -476,6 +489,63 @@ export class CanvasGridRenderer {
         const cell = row.cells[column];
         if (cell !== undefined) {
           this.drawCellContent(context, state, cell, rowIndex, column, defaultForeground);
+        }
+      }
+    }
+    context.restore();
+  }
+
+  private drawAnimatedGridRows(
+    context: CanvasRenderingContext2D,
+    state: NvimGridState,
+    layout: ResolvedGridLayout,
+    view: AnimatedLineView,
+    defaultForeground: number,
+    defaultBackground: number,
+  ): void {
+    const left = layout.margins.left;
+    const right = layout.width - layout.margins.right;
+    const top = layout.margins.top;
+    const bottom = layout.height - layout.margins.bottom;
+    if (right <= left || bottom <= top) {
+      return;
+    }
+    const fractionalRows = Math.floor(view.position) - view.position;
+    const fractionalPixels =
+      Math.round(fractionalRows * LINE_HEIGHT * this.pixelRatio) / this.pixelRatio;
+
+    context.save();
+    context.beginPath();
+    context.rect(
+      left * this.cellWidth,
+      top * LINE_HEIGHT,
+      (right - left) * this.cellWidth,
+      (bottom - top) * LINE_HEIGHT,
+    );
+    context.clip();
+    for (let index = 0; index < view.rows.length; index += 1) {
+      const row = view.rows[index];
+      if (row === null || row === undefined) {
+        continue;
+      }
+      const visualRow = top + index + fractionalPixels / LINE_HEIGHT;
+      for (let column = left; column < right; column += 1) {
+        const cell = row.cells[column];
+        if (cell !== undefined) {
+          this.drawCellBackground(context, state, cell, visualRow, column, defaultBackground);
+        }
+      }
+    }
+    for (let index = 0; index < view.rows.length; index += 1) {
+      const row = view.rows[index];
+      if (row === null || row === undefined) {
+        continue;
+      }
+      const visualRow = top + index + fractionalPixels / LINE_HEIGHT;
+      for (let column = left; column < right; column += 1) {
+        const cell = row.cells[column];
+        if (cell !== undefined) {
+          this.drawCellContent(context, state, cell, visualRow, column, defaultForeground);
         }
       }
     }

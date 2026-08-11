@@ -62,7 +62,7 @@ describe("RenderedLineRing", () => {
     const ring = new RenderedLineRing(3, 2);
     ring.reset(rows("A", "B", "C"));
 
-    expect(ring.sync(rows("X", "Y", "Z"), 5)).toEqual({ reset: true, retainedDelta: 2 });
+    expect(ring.sync(rows("X", "Y", "Z"), 5)).toEqual({ reset: true, retainedDelta: 0 });
     expect(labels(ring.visibleRows(0))).toEqual(["X", "Y", "Z", null]);
     expect(ring.row(-1)).toBeNull();
 
