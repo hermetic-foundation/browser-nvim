@@ -48,6 +48,14 @@ export interface ScrollDrawGeometry {
   readonly translationY: number;
 }
 
+export interface ScrollIncomingDrawGeometry {
+  readonly sourceY: number;
+  readonly height: number;
+  readonly destinationY: number;
+  readonly translationY: number;
+  readonly targetTranslationY: number;
+}
+
 interface MutableScrollEffect {
   scroll: GridScrollRegion | null;
   semanticScrollDelta: number | null;
@@ -671,6 +679,29 @@ export function scrollDrawGeometry(
   };
 }
 
+/** Tiles the authoritative incoming pixels against an interrupted outgoing snapshot. */
+export function scrollIncomingDrawGeometry(
+  scroll: GridScrollRegion,
+  metrics: RendererMetrics,
+  positionRows: number,
+  targetRows: number,
+): ScrollIncomingDrawGeometry {
+  const geometry = scrollDrawGeometry(scroll, metrics, positionRows);
+  const targetGeometry = scrollDrawGeometry(scroll, metrics, targetRows);
+  const translationY = geometry.translationY - targetGeometry.translationY;
+  const sourceY =
+    targetGeometry.translationY < 0
+      ? geometry.clipY + geometry.clipHeight + targetGeometry.translationY
+      : geometry.clipY;
+  return {
+    sourceY,
+    height: Math.abs(targetGeometry.translationY),
+    destinationY: sourceY + translationY,
+    translationY,
+    targetTranslationY: targetGeometry.translationY,
+  };
+}
+
 function validForMetrics(scroll: GridScrollRegion, metrics: RendererMetrics): boolean {
   const stationaryRegions = scroll.stationaryRegions ?? [];
   return (
@@ -739,6 +770,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollVelocity = "0";
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
+    this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollFrameCount = "0";
@@ -988,12 +1020,12 @@ export class CanvasScrollAnimator {
       return;
     }
     const geometry = scrollDrawGeometry(active.scroll, metrics, active.position);
-    const incomingGeometry = scrollDrawGeometry(active.scroll, metrics, active.position - active.target);
-    const incomingRows = Math.abs(active.scroll.rowDelta);
-    const incomingTopRow = active.scroll.rowDelta > 0 ? active.scroll.bottom - incomingRows : active.scroll.top;
-    const incomingBottomRow = incomingTopRow + incomingRows;
-    const incomingTop = Math.round(incomingTopRow * metrics.lineHeight * metrics.pixelRatio);
-    const incomingBottom = Math.round(incomingBottomRow * metrics.lineHeight * metrics.pixelRatio);
+    const incoming = scrollIncomingDrawGeometry(
+      active.scroll,
+      metrics,
+      active.position,
+      active.target,
+    );
     const context = this.context;
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
@@ -1012,17 +1044,19 @@ export class CanvasScrollAnimator {
       geometry.clipWidth,
       geometry.clipHeight,
     );
-    context.drawImage(
-      active.destination,
-      geometry.clipX,
-      incomingTop,
-      geometry.clipWidth,
-      incomingBottom - incomingTop,
-      geometry.clipX,
-      incomingTop + incomingGeometry.translationY,
-      geometry.clipWidth,
-      incomingBottom - incomingTop,
-    );
+    if (incoming.height > 0) {
+      context.drawImage(
+        active.destination,
+        geometry.clipX,
+        incoming.sourceY,
+        geometry.clipWidth,
+        incoming.height,
+        geometry.clipX,
+        incoming.destinationY,
+        geometry.clipWidth,
+        incoming.height,
+      );
+    }
     for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
       const stationaryGeometry = scrollDrawGeometry(
         { ...stationaryRegion, rowDelta: active.scroll.rowDelta },
@@ -1043,7 +1077,8 @@ export class CanvasScrollAnimator {
     }
     this.overlayCanvas.dataset.scrollOffset = active.position.toFixed(4);
     this.overlayCanvas.dataset.scrollTranslationY = String(geometry.translationY);
-    this.overlayCanvas.dataset.scrollIncomingTranslationY = String(incomingGeometry.translationY);
+    this.overlayCanvas.dataset.scrollIncomingTranslationY = String(incoming.translationY);
+    this.overlayCanvas.dataset.scrollTargetTranslationY = String(incoming.targetTranslationY);
     this.overlayCanvas.dataset.scrollFrameCount = String(active.frameCount);
   }
 
@@ -1068,6 +1103,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollVelocity = "0";
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
+    this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     if (resetVelocity) {
       this.pending = null;

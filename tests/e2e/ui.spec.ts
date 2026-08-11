@@ -227,6 +227,33 @@ async function scrollLayerPixels(page: Page): Promise<{
   });
 }
 
+async function internalTransparentScrollRows(page: Page): Promise<number> {
+  return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const occupiedRows: boolean[] = [];
+    for (let y = 0; y < canvas.height; y += 1) {
+      let occupied = false;
+      for (let x = 0; x < canvas.width; x += 1) {
+        if ((pixels[(y * canvas.width + x) * 4 + 3] ?? 0) !== 0) {
+          occupied = true;
+          break;
+        }
+      }
+      occupiedRows.push(occupied);
+    }
+    const first = occupiedRows.indexOf(true);
+    const last = occupiedRows.lastIndexOf(true);
+    if (first < 0 || last < first) {
+      return 0;
+    }
+    return occupiedRows.slice(first, last + 1).filter((occupied) => !occupied).length;
+  });
+}
+
 async function cursorMotionSnapshot(page: Page): Promise<{
   readonly frameCount: number;
   readonly offsetRow: number;
@@ -1025,6 +1052,7 @@ test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits gr
   expect(laterInterruptedDownFrame.offset).toBeGreaterThan(-6);
   expect(laterInterruptedDownFrame.nonTransparentPixels).toBeGreaterThan(0);
   expect(laterInterruptedDownFrame.hash).not.toBe(interruptedDownFrame.hash);
+  expect(await internalTransparentScrollRows(page)).toBe(0);
 
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
@@ -1362,6 +1390,8 @@ test("keeps the cursor synchronized across an interrupted Neovim scroll", async 
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
   await page.clock.runFor(20);
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 2));
+  expect(Number(await scrollLayer.getAttribute("data-scroll-target-translation-y"))).toBeLessThan(-20);
+  expect(await internalTransparentScrollRows(page)).toBe(0);
   const interruptedCursorOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
   expect(interruptedCursorOffset).toBeGreaterThan(1);
   expect(interruptedCursorOffset).toBeLessThanOrEqual(2);

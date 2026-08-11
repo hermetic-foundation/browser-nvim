@@ -6,6 +6,7 @@ import {
   CanvasScrollAnimator,
   RedrawScrollTracker,
   scrollDrawGeometry,
+  scrollIncomingDrawGeometry,
   type GridScrollRegion,
 } from "./scroll";
 
@@ -510,6 +511,28 @@ describe("smooth scroll math", () => {
       translationY: -13,
     });
   });
+
+  it("tiles fractional interrupted targets exactly in both directions", () => {
+    const downward = scrollIncomingDrawGeometry(SCROLL, METRICS, -0.4, -1.625);
+    expect(downward).toEqual({
+      sourceY: 95,
+      height: 65,
+      destinationY: 144,
+      translationY: 49,
+      targetTranslationY: -65,
+    });
+    expect(downward.destinationY).toBe(40 + 120 - 16);
+
+    const upward = scrollIncomingDrawGeometry(SCROLL, METRICS, 0.4, 1.625);
+    expect(upward).toEqual({
+      sourceY: 40,
+      height: 65,
+      destinationY: -9,
+      translationY: -49,
+      targetTranslationY: 65,
+    });
+    expect(upward.destinationY + upward.height).toBe(40 + 16);
+  });
 });
 
 type CanvasOperation =
@@ -751,7 +774,15 @@ describe("canvas scroll animation", () => {
         (outgoing?.kind === "draw" ? outgoing.destinationY - 40 : 0) - (-2 - firstOffset) * 40,
       ),
     ).toBeLessThan(1);
-    expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBeCloseTo(120, 0);
+    expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBe(
+      outgoing?.kind === "draw" ? outgoing.destinationY + outgoing.destinationHeight : 0,
+    );
+    expect(incoming?.kind === "draw" ? incoming.sourceY : 0).toBe(
+      incoming?.kind === "draw" ? incoming.destinationY : 0,
+    );
+    expect(incoming?.kind === "draw" ? incoming.sourceHeight : 0).toBe(
+      incoming?.kind === "draw" ? 160 - incoming.sourceY : 0,
+    );
     expect(overlay.hidden).toBe(true);
     expect(overlay.dataset.scrollState).toBe("idle");
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
