@@ -93,6 +93,10 @@ describe("multigrid line scrolling", () => {
     expect(animator.views().get(2)?.position).toBe(-1);
     expect(lineLabels(animator, 2)).toEqual(["A", "B-new", "C", "D"]);
     expect(animator.viewportOffsetRows(2)).toBe(1);
+    expect(animator.diagnostics().lastDeltas).toEqual(new Map([[2, 1]]));
+
+    animator.synchronize(snapshot, [["grid_line", [2, 1, 0, [["C", 0]], false]]], resolveGridLayouts(snapshot));
+    expect(animator.diagnostics().lastDeltas).toEqual(new Map([[2, 1]]));
 
     driver.advance(16);
     expect(animator.views().get(2)?.position).toBeGreaterThan(-1);
@@ -101,7 +105,10 @@ describe("multigrid line scrolling", () => {
 
   it("snaps all retained motion for reduced-motion users", () => {
     const driver = new FakeAnimationDriver();
-    const animator = new LineScrollAnimator(() => undefined, driver);
+    let frames = 0;
+    const animator = new LineScrollAnimator(() => {
+      frames += 1;
+    }, driver);
     const state = new NvimGridState();
     state.applyRedraw([
       ["grid_resize", [1, 10, 3], [2, 1, 2]],
@@ -123,5 +130,9 @@ describe("multigrid line scrolling", () => {
 
     expect(animator.views().size).toBe(0);
     expect(animator.viewportOffsetRows(2)).toBe(-0);
+    const snappedFrames = frames;
+    animator.setReducedMotion(false);
+    expect(frames).toBe(snappedFrames + 1);
+    expect(animator.diagnostics().reducedMotion).toBe(false);
   });
 });

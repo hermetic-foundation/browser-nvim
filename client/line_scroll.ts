@@ -30,6 +30,8 @@ export interface LineScrollDiagnostics {
   readonly positions: ReadonlyMap<number, number>;
   readonly lastDeltas: ReadonlyMap<number, number>;
   readonly lastResetGrids: readonly number[];
+  readonly reducedMotion: boolean;
+  readonly velocities: ReadonlyMap<number, number>;
 }
 
 const DEFAULT_DRIVER: AnimationDriver = {
@@ -177,7 +179,12 @@ export class LineScrollAnimator {
         }
       }
     }
-    this.lastDeltas = deltas;
+    // Redraw batches which only update decorations frequently arrive directly
+    // after the viewport batch. Keep the latest target change visible for the
+    // whole spring burst instead of replacing it with an empty diagnostic.
+    if (deltas.size > 0) {
+      this.lastDeltas = deltas;
+    }
     this.lastResetGrids = resetGrids;
 
     for (const grid of this.states.keys()) {
@@ -222,6 +229,8 @@ export class LineScrollAnimator {
       positions: new Map([...this.states].map(([grid, state]) => [grid, state.position])),
       lastDeltas: this.lastDeltas,
       lastResetGrids: this.lastResetGrids,
+      reducedMotion: this.reducedMotion,
+      velocities: new Map([...this.states].map(([grid, state]) => [grid, state.velocity])),
     };
   }
 
@@ -229,6 +238,8 @@ export class LineScrollAnimator {
     this.reducedMotion = reduced;
     if (reduced) {
       this.snap();
+    } else {
+      this.onFrame();
     }
   }
 

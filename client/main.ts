@@ -78,13 +78,32 @@ let lastVisualBell = 0;
 
 function publishLineScrollDiagnostics(): void {
   const diagnostics = lineScrollAnimator.diagnostics();
-  canvas.dataset.lineScrollState = diagnostics.animating ? "animating" : "idle";
+  const state = diagnostics.animating
+    ? diagnostics.frameCount === 0
+      ? "pending"
+      : "animating"
+    : "idle";
+  const firstPosition = [...diagnostics.positions.values()].find((position) => position !== 0) ?? 0;
+  const firstVelocity = [...diagnostics.velocities.values()].find((velocity) => velocity !== 0) ?? 0;
+  const lastDelta = diagnostics.lastDeltas.values().next().value ?? 0;
+  canvas.dataset.lineScrollState = state;
   canvas.dataset.lineScrollAnimationCount = String(diagnostics.animationCount);
   canvas.dataset.lineScrollFrameCount = String(diagnostics.frameCount);
   canvas.dataset.lastLineScrollFrameCount = String(diagnostics.lastFrameCount);
   canvas.dataset.lineScrollPositions = JSON.stringify(Object.fromEntries(diagnostics.positions));
   canvas.dataset.lineScrollLastDeltas = JSON.stringify(Object.fromEntries(diagnostics.lastDeltas));
   canvas.dataset.lineScrollLastResetGrids = JSON.stringify(diagnostics.lastResetGrids);
+  canvas.dataset.scrollState = state;
+  canvas.dataset.scrollAnimationCount = String(diagnostics.animationCount);
+  canvas.dataset.scrollFrameCount = String(diagnostics.frameCount);
+  canvas.dataset.lastScrollFrameCount = String(diagnostics.lastFrameCount);
+  canvas.dataset.scrollOffset = String(firstPosition);
+  canvas.dataset.scrollVelocity = String(firstVelocity);
+  canvas.dataset.lastScrollRowDelta = String(lastDelta);
+  canvas.dataset.scrollTargetTranslationY = String(
+    Math.round(firstPosition * renderer.metrics.lineHeight * renderer.metrics.pixelRatio),
+  );
+  canvas.dataset.reducedMotion = String(diagnostics.reducedMotion);
 }
 
 function setStatus(state: "starting" | "ready" | "error" | "closed", label: string): void {
