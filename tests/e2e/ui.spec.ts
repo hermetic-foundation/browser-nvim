@@ -1780,6 +1780,11 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   await page.keyboard.press("Enter");
   await page.clock.runFor(500);
   await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toContain("export interface");
+  await runNvimCommand(
+    page,
+    "set cursorline | highlight CursorLine guibg=#ff0000",
+    "guibg=#ff0000",
+  );
   await page.keyboard.type("1000Gzt");
   await page.clock.runFor(1_200);
   await pointAtGridCenter(page);
@@ -1801,6 +1806,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);
+    expect((await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 0, red: 255 })).count).toBe(0);
     await page.clock.runFor(20);
     await page.screenshot({
       path: testInfo.outputPath(`up-wheel-${String(index + 1).padStart(2, "0")}.png`),
@@ -1845,6 +1851,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
       idleCursorLineBands.count,
     );
+    expect((await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 0, red: 255 })).count).toBe(0);
     await page.screenshot({
       path: testInfo.outputPath(`up-cursor-${String(index + 1).padStart(2, "0")}.png`),
     });

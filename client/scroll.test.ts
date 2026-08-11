@@ -821,6 +821,26 @@ describe("canvas scroll animation", () => {
     expect(destinationCopy.drawSources).toEqual([destination as unknown as CanvasImageSource]);
   });
 
+  it("retains cursor-decoration cleanup rows across a pending scroll burst", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    const cursorDecorationRegions = [{ grid: 1, top: 2, bottom: 3, left: 2, right: 8 }];
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(animator.prepare({ ...SCROLL, cursorDecorationRegions }, METRICS)).toBe(true);
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    expect(animator.pendingCursorDecorationRegions).toEqual(cursorDecorationRegions);
+  });
+
   it("refuses stationary regions that escape their scroll viewport", () => {
     const base = new FakeCanvas();
     base.width = 150;

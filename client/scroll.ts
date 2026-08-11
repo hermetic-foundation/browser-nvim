@@ -161,6 +161,38 @@ function mergedStationaryRegions(
   );
 }
 
+function mergedCursorDecorationRegions(
+  left: GridScrollRegion,
+  right: GridScrollRegion,
+): readonly GridDamageRegion[] {
+  const regions = new Map<string, GridDamageRegion>();
+  for (const region of [
+    ...(left.cursorDecorationRegions ?? []),
+    ...(right.cursorDecorationRegions ?? []),
+  ]) {
+    regions.set(
+      `${String(region.grid)}:${String(region.top)}:${String(region.bottom)}:${String(region.left)}:${String(region.right)}`,
+      region,
+    );
+  }
+  return [...regions.values()].sort(
+    (leftRegion, rightRegion) =>
+      leftRegion.grid - rightRegion.grid ||
+      leftRegion.top - rightRegion.top ||
+      leftRegion.bottom - rightRegion.bottom ||
+      leftRegion.left - rightRegion.left ||
+      leftRegion.right - rightRegion.right,
+  );
+}
+
+function withMergedCursorDecorationRegions(
+  scroll: GridScrollRegion,
+  other: GridScrollRegion,
+): GridScrollRegion {
+  const cursorDecorationRegions = mergedCursorDecorationRegions(scroll, other);
+  return cursorDecorationRegions.length === 0 ? scroll : { ...scroll, cursorDecorationRegions };
+}
+
 function normalizedStationaryRegions(
   regions: readonly GridDamageRegion[],
 ): readonly GridDamageRegion[] {
@@ -1013,6 +1045,10 @@ export class CanvasScrollAnimator {
       }
       const rowDelta = this.pending.scroll.rowDelta + scroll.rowDelta;
       const target = this.pending.target - scroll.rowDelta;
+      const combinedScroll = withMergedCursorDecorationRegions(
+        { ...scroll, rowDelta },
+        this.pending.scroll,
+      );
       const maskRegions = normalizedStationaryRegions([
         ...this.pending.maskRegions,
         ...(scroll.stationaryRegions ?? []),
@@ -1029,7 +1065,7 @@ export class CanvasScrollAnimator {
         this.pending = {
           maskRegions,
           position: 0,
-          scroll,
+          scroll: withMergedCursorDecorationRegions(scroll, this.pending.scroll),
           source: this.maskStationaryRegions(
             sourceOverride ?? this.captureBase(),
             { ...scroll, stationaryRegions: maskRegions },
@@ -1043,7 +1079,7 @@ export class CanvasScrollAnimator {
       }
       this.pending = {
         ...this.pending,
-        scroll: { ...scroll, rowDelta },
+        scroll: combinedScroll,
         maskRegions,
         target,
       };
@@ -1063,6 +1099,7 @@ export class CanvasScrollAnimator {
     let position = 0;
     let maskRegions = normalizedStationaryRegions(scroll.stationaryRegions ?? []);
     if (active !== null && sameRegion(active.scroll, scroll)) {
+      scroll = withMergedCursorDecorationRegions(scroll, active.scroll);
       maskRegions = normalizedStationaryRegions([
         ...active.maskRegions,
         ...(scroll.stationaryRegions ?? []),
