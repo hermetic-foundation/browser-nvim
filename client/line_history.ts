@@ -1,0 +1,111 @@
+import type { GridRowSnapshot } from "./grid";
+
+interface StoredRow {
+  readonly absoluteIndex: number;
+  readonly row: GridRowSnapshot;
+}
+
+export interface LineHistorySyncResult {
+  readonly reset: boolean;
+  readonly retainedDelta: number;
+}
+
+function modulo(value: number, divisor: number): number {
+  return ((value % divisor) + divisor) % divisor;
+}
+
+function copyRow(row: GridRowSnapshot): GridRowSnapshot {
+  return { cells: [...row.cells], wrap: row.wrap };
+}
+
+/**
+ * Bounded per-window row history. Slots are keyed by absolute viewport-line identity so rotating
+ * the logical origin never copies retained rows. Current rows overwrite matching historical rows
+ * on every flush, which keeps highlights and other decorations synchronized while motion trails.
+ */
+export class RenderedLineRing {
+  private slots: Array<StoredRow | null>;
+  private baseIndex = 0;
+  private initialized = false;
+
+  public constructor(
+    private height: number,
+    public readonly maximumLag: number,
+  ) {
+    if (!Number.isSafeInteger(height) || height <= 0) {
+      throw new Error("Rendered-line history height must be a positive integer");
+    }
+    if (!Number.isSafeInteger(maximumLag) || maximumLag < 1) {
+      throw new Error("Rendered-line history lag must be a positive integer");
+    }
+    this.slots = Array.from({ length: this.capacity }, () => null);
+  }
+
+  public get viewportHeight(): number {
+    return this.height;
+  }
+
+  public get capacity(): number {
+    return this.height + this.maximumLag * 2;
+  }
+
+  public reset(rows: readonly GridRowSnapshot[]): void {
+    this.height = rows.length;
+    if (this.height <= 0) {
+      throw new Error("Rendered-line history cannot reset to an empty viewport");
+    }
+    this.slots = Array.from({ length: this.capacity }, () => null);
+    this.baseIndex = 0;
+    this.initialized = true;
+    this.storeCurrentRows(rows);
+  }
+
+  /** Synchronizes newest rows and retains as much prior history as the bounded ring can address. */
+  public sync(rows: readonly GridRowSnapshot[], scrollDelta: number): LineHistorySyncResult {
+    if (!Number.isSafeInteger(scrollDelta)) {
+      throw new Error("Rendered-line scroll delta must be an integer");
+    }
+    if (!this.initialized || rows.length !== this.height) {
+      this.reset(rows);
+      return { reset: true, retainedDelta: 0 };
+    }
+
+    const retainedDelta = Math.max(-this.maximumLag, Math.min(this.maximumLag, scrollDelta));
+    if (retainedDelta !== scrollDelta) {
+      this.reset(rows);
+      return { reset: true, retainedDelta };
+    }
+    this.baseIndex += scrollDelta;
+    this.storeCurrentRows(rows);
+    return { reset: false, retainedDelta };
+  }
+
+  /** Returns a row relative to the newest viewport top, or null when it fell outside history. */
+  public row(relativeIndex: number): GridRowSnapshot | null {
+    if (!this.initialized || !Number.isSafeInteger(relativeIndex)) {
+      return null;
+    }
+    const absoluteIndex = this.baseIndex + relativeIndex;
+    const stored = this.slots[modulo(absoluteIndex, this.capacity)];
+    return stored?.absoluteIndex === absoluteIndex ? stored.row : null;
+  }
+
+  public visibleRows(position: number): readonly (GridRowSnapshot | null)[] {
+    const first = Math.floor(position);
+    return Array.from({ length: this.height + 1 }, (_, index) => this.row(first + index));
+  }
+
+  private storeCurrentRows(rows: readonly GridRowSnapshot[]): void {
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (row === undefined) {
+        continue;
+      }
+      const absoluteIndex = this.baseIndex + index;
+      this.slots[modulo(absoluteIndex, this.capacity)] = {
+        absoluteIndex,
+        row: copyRow(row),
+      };
+    }
+  }
+}

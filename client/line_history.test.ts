@@ -1,0 +1,74 @@
+import { describe, expect, it } from "vitest";
+
+import type { GridRowSnapshot } from "./grid";
+import { RenderedLineRing } from "./line_history";
+
+function rows(...labels: string[]): GridRowSnapshot[] {
+  return labels.map((text, index) => ({
+    cells: [{ text, highlightId: index, continuation: false }],
+    wrap: false,
+  }));
+}
+
+function labels(value: readonly (GridRowSnapshot | null)[]): Array<string | null> {
+  return value.map((row) => row?.cells[0]?.text ?? null);
+}
+
+describe("RenderedLineRing", () => {
+  it("retains rows above the newest viewport after downward scrolling", () => {
+    const ring = new RenderedLineRing(3, 3);
+    ring.reset(rows("A", "B", "C"));
+
+    expect(ring.sync(rows("B", "C", "D"), 1)).toEqual({ reset: false, retainedDelta: 1 });
+    expect(labels(ring.visibleRows(-1))).toEqual(["A", "B", "C", "D"]);
+    expect(labels(ring.visibleRows(-0.5))).toEqual(["A", "B", "C", "D"]);
+  });
+
+  it("retains rows below the newest viewport after upward scrolling", () => {
+    const ring = new RenderedLineRing(3, 3);
+    ring.reset(rows("B", "C", "D"));
+
+    expect(ring.sync(rows("A", "B", "C"), -1)).toEqual({ reset: false, retainedDelta: -1 });
+    expect(labels(ring.visibleRows(1))).toEqual(["B", "C", "D", null]);
+  });
+
+  it("overwrites overlapping historical rows with the newest flushed decoration state", () => {
+    const ring = new RenderedLineRing(3, 3);
+    const oldRows = rows("A", "B", "C");
+    oldRows[1] = {
+      cells: [{ text: "B-old-cursorline", highlightId: 99, continuation: false }],
+      wrap: false,
+    };
+    ring.reset(oldRows);
+
+    ring.sync(rows("B-current", "C-current", "D-current"), 1);
+
+    expect(ring.row(0)?.cells[0]).toMatchObject({ text: "B-current", highlightId: 0 });
+    expect(ring.row(-1)?.cells[0]?.text).toBe("A");
+  });
+
+  it("preserves multiple sync points while input outruns the animation", () => {
+    const ring = new RenderedLineRing(3, 4);
+    ring.reset(rows("A", "B", "C"));
+    ring.sync(rows("B", "C", "D"), 1);
+    ring.sync(rows("C", "D", "E"), 1);
+
+    expect(labels(ring.visibleRows(-2))).toEqual(["A", "B", "C", "D"]);
+    expect(labels(ring.visibleRows(-1))).toEqual(["B", "C", "D", "E"]);
+    expect(labels(ring.visibleRows(0))).toEqual(["C", "D", "E", null]);
+  });
+
+  it("rebases when a delta exceeds retained lag or the viewport height changes", () => {
+    const ring = new RenderedLineRing(3, 2);
+    ring.reset(rows("A", "B", "C"));
+
+    expect(ring.sync(rows("X", "Y", "Z"), 5)).toEqual({ reset: true, retainedDelta: 2 });
+    expect(labels(ring.visibleRows(0))).toEqual(["X", "Y", "Z", null]);
+    expect(ring.row(-1)).toBeNull();
+
+    expect(ring.sync(rows("L", "M"), 1)).toEqual({ reset: true, retainedDelta: 0 });
+    expect(ring.viewportHeight).toBe(2);
+    expect(ring.capacity).toBe(6);
+    expect(labels(ring.visibleRows(0))).toEqual(["L", "M", null]);
+  });
+});
