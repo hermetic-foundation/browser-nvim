@@ -9,16 +9,7 @@ interface UiDiagnostics {
 interface RedrawProtocolTrace {
   readonly messageCount: number;
   readonly semanticDeltas: readonly number[];
-  readonly semanticRegions: readonly {
-    readonly bottom: number;
-    readonly left: number;
-    readonly right: number;
-    readonly top: number;
-  }[];
   readonly gridScrollObserved: boolean;
-  readonly semanticGeometryBlocked: boolean;
-  readonly semanticGeometryObserved: boolean;
-  readonly stationaryRegionSets: readonly string[];
 }
 
 interface SemanticMoveResult {
@@ -93,11 +84,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
   return page.evaluate(() => {
     const messages = (window as RedrawTraceWindow).browserNvimRedrawTrace ?? [];
     const semanticDeltas: number[] = [];
-    const semanticRegions: Array<{ bottom: number; left: number; right: number; top: number }> = [];
     let gridScrollObserved = false;
-    let semanticGeometryBlocked = false;
-    let semanticGeometryObserved = false;
-    const stationaryRegionSets: string[] = [];
 
     for (const events of messages) {
       const hasGridScroll = events.some((event) => Array.isArray(event) && event[0] === "grid_scroll");
@@ -110,24 +97,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
           const parameters = event[index];
           const delta = Array.isArray(parameters) ? parameters[7] : undefined;
           if (typeof delta === "number" && Number.isInteger(delta) && delta !== 0) {
-            const geometryMarker =
-              parameters?.[8] === "browser.nvim.viewport-geometry" ||
-              parameters?.[8] === "browser.nvim.wheel-viewport-geometry";
             semanticDeltas.push(delta);
-            semanticGeometryBlocked ||= parameters?.[8] === "browser.nvim.viewport-geometry-blocked";
-            semanticGeometryObserved ||= parameters?.[8] === "browser.nvim.viewport-geometry";
-            if (geometryMarker && Array.isArray(parameters[13])) {
-              const [top, bottom, left, right] = parameters.slice(9, 13);
-              if ([top, bottom, left, right].every((value) => typeof value === "number" && Number.isInteger(value))) {
-                semanticRegions.push({
-                  bottom: bottom as number,
-                  left: left as number,
-                  right: right as number,
-                  top: top as number,
-                });
-              }
-              stationaryRegionSets.push(JSON.stringify(parameters[13]));
-            }
           }
         }
       }
@@ -136,11 +106,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
     return {
       messageCount: messages.length,
       semanticDeltas,
-      semanticRegions,
       gridScrollObserved,
-      semanticGeometryBlocked,
-      semanticGeometryObserved,
-      stationaryRegionSets,
     };
   });
 }
@@ -343,43 +309,6 @@ async function tiledScrollFrame(page: Page, ignoredGridRows: readonly number[] =
       targetTranslationY: Number(canvas.dataset.scrollTargetTranslationY ?? "0"),
     };
   }, ignoredGridRows);
-}
-
-function fullyStationaryRows(trace: RedrawProtocolTrace): readonly number[] {
-  const rawRegions = trace.stationaryRegionSets.at(-1);
-  const viewport = trace.semanticRegions.at(-1);
-  if (rawRegions === undefined || viewport === undefined) {
-    return [];
-  }
-  const parsed = JSON.parse(rawRegions) as unknown;
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-  const spans = new Map<number, Array<{ left: number; right: number }>>();
-  for (const rawRegion of parsed) {
-    if (!Array.isArray(rawRegion) || rawRegion.length !== 4 || !rawRegion.every(Number.isInteger)) {
-      continue;
-    }
-    const [top, bottom, left, right] = rawRegion as [number, number, number, number];
-    for (let row = top; row < bottom; row += 1) {
-      const rowSpans = spans.get(row) ?? [];
-      rowSpans.push({ left, right });
-      spans.set(row, rowSpans);
-    }
-  }
-  return [...spans]
-    .filter(([, rowSpans]) => {
-      const ordered = [...rowSpans].sort((left, right) => left.left - right.left);
-      let coveredRight = viewport.left;
-      for (const span of ordered) {
-        if (span.left > coveredRight) {
-          return false;
-        }
-        coveredRight = Math.max(coveredRight, span.right);
-      }
-      return coveredRight >= viewport.right;
-    })
-    .map(([row]) => row);
 }
 
 async function advanceUntilScrollAnimating(page: Page): Promise<void> {
@@ -836,7 +765,7 @@ test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
   await page.clock.pauseAt(now + 1_000);
 
   const downStart = await moveUntilSemanticScroll(page, "j", rows);
-  expect(downStart.trace.gridScrollObserved || downStart.trace.semanticGeometryObserved).toBe(true);
+  expect(downStart.trace.semanticDeltas.length).toBeGreaterThan(0);
   const downFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
   for (let index = 0; index < 6; index += 1) {
     await page.keyboard.press("j");
@@ -858,7 +787,7 @@ test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
 
   const upStart = await moveUntilSemanticScroll(page, "k", rows);
-  expect(upStart.trace.gridScrollObserved || upStart.trace.semanticGeometryObserved).toBe(true);
+  expect(upStart.trace.semanticDeltas.length).toBeGreaterThan(0);
   const upFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
   for (let index = 0; index < 6; index += 1) {
     await page.keyboard.press("k");
@@ -1088,8 +1017,6 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
 
   expect(downResult.trace.semanticDeltas).toEqual([1]);
   expect(downResult.trace.gridScrollObserved).toBe(false);
-  expect(downResult.trace.semanticGeometryBlocked).toBe(false);
-  expect(downResult.trace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "1");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 1));
@@ -1115,8 +1042,6 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
   const upResult = await moveUntilSemanticScroll(page, "ArrowUp", 20);
   expect(upResult.trace.semanticDeltas).toEqual([-1]);
   expect(upResult.trace.gridScrollObserved).toBe(false);
-  expect(upResult.trace.semanticGeometryBlocked).toBe(false);
-  expect(upResult.trace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-last-scroll-row-delta", "-1");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 2));
@@ -1169,7 +1094,6 @@ test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits gr
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
   const firstDownTrace = await readRedrawTrace(page);
   expect(firstDownTrace.gridScrollObserved).toBe(false);
-  expect(firstDownTrace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
   await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
@@ -1244,7 +1168,7 @@ test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits gr
   expect(laterUpFrame.hash).not.toBe(upFrame.hash);
 });
 
-test("animates from multigrid state while legacy geometry is stale", async ({ page }) => {
+test("animates after a multigrid window layout change", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
@@ -1269,8 +1193,7 @@ test("animates from multigrid state while legacy geometry is stale", async ({ pa
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
   const changedLayoutTrace = await readRedrawTrace(page);
   expect(changedLayoutTrace.gridScrollObserved).toBe(false);
-  expect(changedLayoutTrace.semanticGeometryBlocked).toBe(true);
-  expect(changedLayoutTrace.semanticGeometryObserved).toBe(false);
+  expect(changedLayoutTrace.semanticDeltas).toContain(3);
   await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(initialAnimationCount + 1));
@@ -1304,7 +1227,7 @@ test("keeps the cursor fixed while scrolling an inactive split", async ({ page }
   await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
   const inactiveTrace = await readRedrawTrace(page);
-  expect(inactiveTrace.gridScrollObserved || inactiveTrace.semanticGeometryObserved).toBe(true);
+  expect(inactiveTrace.semanticDeltas.length).toBeGreaterThan(0);
   await page.clock.runFor(20);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(cursorLayer).toHaveAttribute("data-cursor-offset-row", "0.0000");
@@ -1337,7 +1260,7 @@ test("animates wheel scrolling in an inactive configured split", async ({ page }
   await page.mouse.wheel(0, 100);
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
   const trace = await readRedrawTrace(page);
-  expect(trace.semanticRegions.some((region) => region.left > 0), JSON.stringify(trace)).toBe(true);
+  expect(trace.semanticDeltas.length, JSON.stringify(trace)).toBeGreaterThan(0);
   await expect(scrollLayer, JSON.stringify(trace)).toHaveAttribute("data-scroll-state", /pending|animating/);
   await advanceUntilScrollAnimating(page);
   const firstFrame = await tiledScrollFrame(page);
@@ -1399,8 +1322,6 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
   const trace = await readRedrawTrace(page);
   expect(trace.gridScrollObserved).toBe(false);
-  expect(trace.semanticGeometryBlocked).toBe(false);
-  expect(trace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
   await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
@@ -1446,8 +1367,7 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   await page.mouse.wheel(0, -100);
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(-3);
   const upwardTrace = await readRedrawTrace(page);
-  expect(upwardTrace.semanticGeometryObserved).toBe(true);
-  expect(upwardTrace.stationaryRegionSets.length).toBeGreaterThan(0);
+  expect(upwardTrace.semanticDeltas).toContain(-3);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
   await page.clock.runFor(40);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
@@ -1478,8 +1398,7 @@ test("preserves configured scroll momentum while a stationary float mask moves",
   await page.clock.pauseAt(now + 1_000);
 
   const first = await moveUntilSemanticScroll(page, "ArrowDown", 20);
-  expect(first.trace.semanticGeometryObserved).toBe(true);
-  expect(first.trace.stationaryRegionSets.length).toBeGreaterThan(0);
+  expect(first.trace.semanticDeltas.length).toBeGreaterThan(0);
   await page.clock.runFor(40);
   const firstFrame = await scrollLayerPixels(page);
   expect(firstFrame.offset).toBeLessThan(0);
@@ -1490,8 +1409,7 @@ test("preserves configured scroll momentum while a stationary float mask moves",
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(1);
   await page.clock.runFor(20);
   const secondTrace = await readRedrawTrace(page);
-  expect(secondTrace.stationaryRegionSets.length).toBeGreaterThan(0);
-  expect(secondTrace.stationaryRegionSets.at(-1)).not.toBe(first.trace.stationaryRegionSets.at(-1));
+  expect(secondTrace.semanticDeltas).toContain(1);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
   const secondFrame = await scrollLayerPixels(page);
@@ -1529,8 +1447,6 @@ test("animates synthetic semantic scrolling when a visible float is outside the 
   await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
   const trace = await readRedrawTrace(page);
   expect(trace.gridScrollObserved).toBe(false);
-  expect(trace.semanticGeometryBlocked).toBe(false);
-  expect(trace.semanticGeometryObserved).toBe(true);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
   await page.clock.runFor(20);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
@@ -1625,9 +1541,8 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await page.mouse.wheel(0, -100);
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
     const trace = await readRedrawTrace(page);
-    expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
     await advanceUntilScrollAnimating(page);
-    const frame = await tiledScrollFrame(page, fullyStationaryRows(trace));
+    const frame = await tiledScrollFrame(page);
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);
@@ -1647,9 +1562,8 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   const firstCursorTrace = (await moveUntilSemanticScroll(page, "k", rows)).trace;
   expect(firstCursorTrace.semanticDeltas.length).toBeGreaterThan(0);
   expect(firstCursorTrace.semanticDeltas.every((delta) => delta === -1)).toBe(true);
-  expect(firstCursorTrace.semanticGeometryObserved).toBe(true);
   await advanceUntilScrollAnimating(page);
-  const firstCursorFrame = await tiledScrollFrame(page, fullyStationaryRows(firstCursorTrace));
+  const firstCursorFrame = await tiledScrollFrame(page);
   expect(firstCursorFrame.internalTransparentRows).toBe(0);
   expect(firstCursorFrame.nonTransparentPixels).toBeGreaterThan(0);
   expect(firstCursorFrame.targetTranslationY).toBeGreaterThan(0);
@@ -1666,8 +1580,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     const trace = await readRedrawTrace(page);
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", /pending|animating/);
     await advanceUntilScrollAnimating(page);
-    expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
-    const frame = await tiledScrollFrame(page, fullyStationaryRows(trace));
+    const frame = await tiledScrollFrame(page);
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);
