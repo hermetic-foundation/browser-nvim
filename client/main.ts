@@ -3,7 +3,7 @@ import "./style.css";
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
-import { composedGridText, resolveGridLayouts, screenGridPoint } from "./layout";
+import { composedGridText, gridPointFromScreen, resolveGridLayouts, screenGridPoint } from "./layout";
 import { LineScrollAnimator } from "./line_scroll";
 import {
   CompositionInput,
@@ -210,6 +210,17 @@ function focusEditor(): void {
   input.focus({ preventScroll: true });
 }
 
+function mouseGridPoint(clientX: number, clientY: number): { grid: number; row: number; column: number } {
+  const screen = renderer.pointFromClient(clientX, clientY);
+  return (
+    gridPointFromScreen(resolveGridLayouts(gridState.snapshot()), screen.row, screen.column) ?? {
+      grid: 0,
+      row: screen.row,
+      column: screen.column,
+    }
+  );
+}
+
 canvas.addEventListener("pointerdown", (event) => {
   focusEditor();
   const button = pointerButtonToNvim(event.button);
@@ -223,13 +234,13 @@ canvas.addEventListener("pointerdown", (event) => {
   }
   activePointer = { id: event.pointerId, button };
   canvas.setPointerCapture(event.pointerId);
-  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  const point = mouseGridPoint(event.clientX, event.clientY);
   sendWhenReady((active) =>
     active.mouse({
       button,
       action,
       modifiers: formatMouseModifiers(event),
-      grid: 0,
+      grid: point.grid,
       row: point.row,
       column: point.column,
     }),
@@ -245,13 +256,13 @@ canvas.addEventListener("pointermove", (event) => {
   if (action !== "drag") {
     return;
   }
-  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  const point = mouseGridPoint(event.clientX, event.clientY);
   sendWhenReady((active) =>
     active.mouse({
       button: activePointer?.button ?? "left",
       action,
       modifiers: formatMouseModifiers(event),
-      grid: 0,
+      grid: point.grid,
       row: point.row,
       column: point.column,
     }),
@@ -268,13 +279,13 @@ function releasePointer(event: PointerEvent): void {
   if (!gridState.mouseEnabled || button === null) {
     return;
   }
-  const point = renderer.pointFromClient(event.clientX, event.clientY);
+  const point = mouseGridPoint(event.clientX, event.clientY);
   sendWhenReady((active) =>
     active.mouse({
       button,
       action: "release",
       modifiers: formatMouseModifiers(event),
-      grid: 0,
+      grid: point.grid,
       row: point.row,
       column: point.column,
     }),
@@ -295,13 +306,13 @@ canvas.addEventListener(
     if (action === null) {
       return;
     }
-    const point = renderer.pointFromClient(event.clientX, event.clientY);
+    const point = mouseGridPoint(event.clientX, event.clientY);
     sendWhenReady((active) =>
       active.mouse({
         button: "wheel",
         action,
         modifiers: formatMouseModifiers(event),
-        grid: 0,
+        grid: point.grid,
         row: point.row,
         column: point.column,
       }),

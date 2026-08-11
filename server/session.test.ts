@@ -63,6 +63,34 @@ describe("Neovim session internals", () => {
     });
   });
 
+  it("adds a measured wheel delta only when Neovim omits native scroll motion", () => {
+    const window = { data: new Uint8Array([1]) };
+    const repaint = [["grid_line", [2, 0, 0, [["line"]], false]], ["flush", []]];
+    expect(sessionInternals.hasGridRedraw(repaint, 2)).toBe(true);
+    expect(sessionInternals.addWheelDelta(repaint, 2, window, 3)).toEqual([
+      ["grid_line", [2, 0, 0, [["line"]], false]],
+      ["win_viewport", [2, window, 0, 0, 0, 0, 0, 3]],
+      ["flush", []],
+    ]);
+
+    const native = [["win_viewport", [2, window, 1, 10, 2, 0, 20, 3]], ["flush", []]];
+    expect(sessionInternals.hasNativeGridDelta(native, 2)).toBe(true);
+    expect(sessionInternals.addWheelDelta(native, 2, window, 3)).toBe(native);
+  });
+
+  it("tracks the Neovim window handle for each live multigrid window", () => {
+    const windows = new Map<number, unknown>();
+    const first = { data: new Uint8Array([1]) };
+    const second = { data: new Uint8Array([2]) };
+    sessionInternals.updateGridWindows(
+      [["win_pos", [2, first, 0, 0, 20, 10]], ["win_float_pos", [3, second, "NW", 1, 2, 3, true, 50]]],
+      windows,
+    );
+    expect(windows).toEqual(new Map([[2, first], [3, second]]));
+    sessionInternals.updateGridWindows([["grid_destroy", [2]]], windows);
+    expect(windows).toEqual(new Map([[3, second]]));
+  });
+
   it("slices partially accepted UTF-8 input at character boundaries", () => {
     expect(sessionInternals.remainingInputAfterBytes("abλ界", 4)).toBe("界");
     expect(sessionInternals.remainingInputAfterBytes("abλ界", 7)).toBe("");

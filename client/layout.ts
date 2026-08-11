@@ -21,6 +21,10 @@ export interface ScreenGridPoint {
   readonly column: number;
 }
 
+export interface HitGridPoint extends ScreenGridPoint {
+  readonly grid: number;
+}
+
 const ROOT_MARGINS: GridViewportMargins = Object.freeze({ top: 0, bottom: 0, left: 0, right: 0 });
 
 /** Resolves multigrid anchors into root-grid coordinates and returns back-to-front draw order. */
@@ -113,6 +117,31 @@ export function screenGridPoint(
 ): ScreenGridPoint | null {
   const layout = layouts.find((candidate) => candidate.grid === grid);
   return layout === undefined ? null : { row: layout.row + row, column: layout.column + column };
+}
+
+/** Maps a root-grid cell to the topmost visible multigrid and its local coordinates. */
+export function gridPointFromScreen(
+  layouts: readonly ResolvedGridLayout[],
+  row: number,
+  column: number,
+): HitGridPoint | null {
+  for (let index = layouts.length - 1; index >= 0; index -= 1) {
+    const layout = layouts[index];
+    if (
+      layout !== undefined &&
+      row >= layout.row &&
+      row < layout.row + layout.height &&
+      column >= layout.column &&
+      column < layout.column + layout.width
+    ) {
+      return {
+        grid: layout.grid,
+        row: Math.floor(row - layout.row),
+        column: Math.floor(column - layout.column),
+      };
+    }
+  }
+  return null;
 }
 
 /** Produces a screen-reader representation using the same back-to-front grid composition. */

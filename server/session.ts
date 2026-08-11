@@ -18,6 +18,13 @@ interface ApiMetadata {
   readonly uiOptions: readonly string[];
 }
 
+interface PendingWheelDelta {
+  readonly grid: number;
+  readonly result: Promise<number | null>;
+  readonly window: unknown;
+  used: boolean;
+}
+
 export interface NvimSessionOptions {
   readonly executable: string;
   readonly arguments: readonly string[];
@@ -38,6 +45,15 @@ const INPUT_RETRY_DELAY_MS = 1;
 const MAX_CONSECUTIVE_INPUT_STALLS = 100;
 const MAX_QUEUED_CLIENT_MESSAGES = 512;
 const MAX_WEBSOCKET_BUFFERED_BYTES = MAX_TEXT_BYTES * 4;
+const WINDOW_TOPLINE_LUA = `
+local win = ...
+if not vim.api.nvim_win_is_valid(win) then
+  return nil
+end
+return vim.api.nvim_win_call(win, function()
+  return vim.fn.line('w0')
+end)
+`;
 export interface SessionDiagnostics {
   readonly pid: number | null;
   readonly attached: boolean;
@@ -60,6 +76,68 @@ function defaultSpawn(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function updateGridWindows(events: readonly unknown[], windows: Map<number, unknown>): void {
+  for (const rawEvent of events) {
+    if (!Array.isArray(rawEvent) || typeof rawEvent[0] !== "string") {
+      continue;
+    }
+    for (let index = 1; index < rawEvent.length; index += 1) {
+      const parameters = rawEvent[index];
+      if (!Array.isArray(parameters) || !Number.isSafeInteger(parameters[0])) {
+        continue;
+      }
+      const grid = parameters[0] as number;
+      if (rawEvent[0] === "win_pos" || rawEvent[0] === "win_float_pos" || rawEvent[0] === "win_viewport") {
+        windows.set(grid, parameters[1]);
+      } else if (rawEvent[0] === "grid_destroy") {
+        windows.delete(grid);
+      }
+    }
+  }
+}
+
+function hasGridRedraw(events: readonly unknown[], grid: number): boolean {
+  return events.some(
+    (rawEvent) =>
+      Array.isArray(rawEvent) &&
+      (rawEvent[0] === "grid_line" || rawEvent[0] === "grid_scroll" || rawEvent[0] === "win_viewport") &&
+      rawEvent.slice(1).some((parameters) => Array.isArray(parameters) && parameters[0] === grid),
+  );
+}
+
+function hasNativeGridDelta(events: readonly unknown[], grid: number): boolean {
+  return events.some(
+    (rawEvent) =>
+      Array.isArray(rawEvent) &&
+      ((rawEvent[0] === "grid_scroll" &&
+        rawEvent.slice(1).some(
+          (parameters) => Array.isArray(parameters) && parameters[0] === grid && parameters[5] !== 0,
+        )) ||
+        (rawEvent[0] === "win_viewport" &&
+          rawEvent.slice(1).some(
+            (parameters) => Array.isArray(parameters) && parameters[0] === grid && parameters[7] !== 0,
+          ))),
+  );
+}
+
+function addWheelDelta(
+  events: readonly unknown[],
+  grid: number,
+  window: unknown,
+  delta: number,
+): readonly unknown[] {
+  if (delta === 0 || hasNativeGridDelta(events, grid)) {
+    return events;
+  }
+  const enriched = [...events];
+  const flush = enriched.findIndex((event) => Array.isArray(event) && event[0] === "flush");
+  enriched.splice(flush < 0 ? enriched.length : flush, 0, [
+    "win_viewport",
+    [grid, window, 0, 0, 0, 0, 0, delta],
+  ]);
+  return enriched;
 }
 
 function parseApiMetadata(value: unknown): ApiMetadata {
@@ -165,6 +243,9 @@ export class NvimSession {
   private resolveReady!: () => void;
   private rejectReady!: (error: Error) => void;
   private operationQueue: Promise<void> = Promise.resolve();
+  private redrawSendQueue: Promise<void> = Promise.resolve();
+  private readonly gridWindows = new Map<number, unknown>();
+  private pendingWheelDelta: PendingWheelDelta | null = null;
   private queuedClientMessages = 0;
   private attached = false;
   private closing = false;
@@ -331,14 +412,11 @@ export class NvimSession {
         await this.rpc.request("nvim_ui_try_resize", [message.columns, message.rows]);
         return;
       case "mouse":
-        await this.rpc.request("nvim_input_mouse", [
-          message.button,
-          message.action,
-          message.modifiers,
-          message.grid,
-          message.row,
-          message.column,
-        ]);
+        if (message.button === "wheel" && (message.action === "up" || message.action === "down")) {
+          await this.wheel(message);
+        } else {
+          await this.sendMouse(message);
+        }
         return;
       case "focus":
         await this.rpc.request("nvim_ui_set_focus", [message.focused]);
@@ -377,9 +455,71 @@ export class NvimSession {
     await writeNvimInput(keys, (remaining) => this.rpc.request<number>("nvim_input", [remaining]));
   }
 
+  private sendMouse(message: Extract<ClientMessage, { readonly type: "mouse" }>): Promise<unknown> {
+    return this.rpc.request("nvim_input_mouse", [
+      message.button,
+      message.action,
+      message.modifiers,
+      message.grid,
+      message.row,
+      message.column,
+    ]);
+  }
+
+  private async wheel(message: Extract<ClientMessage, { readonly type: "mouse" }>): Promise<void> {
+    const window = this.gridWindows.get(message.grid);
+    if (window === undefined) {
+      await this.sendMouse(message);
+      return;
+    }
+    const before = await this.windowTopline(window).catch(() => null);
+    let resolveDelta!: (delta: number | null) => void;
+    const pending: PendingWheelDelta = {
+      grid: message.grid,
+      result: new Promise((resolve) => {
+        resolveDelta = resolve;
+      }),
+      window,
+      used: false,
+    };
+    this.pendingWheelDelta = pending;
+    try {
+      await this.sendMouse(message);
+      let after = before;
+      for (let attempt = 0; attempt < 20 && after === before; attempt += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, INPUT_RETRY_DELAY_MS));
+        after = await this.windowTopline(window).catch(() => null);
+      }
+      resolveDelta(before === null || after === null ? null : after - before);
+    } catch (error: unknown) {
+      resolveDelta(null);
+      throw error;
+    }
+  }
+
+  private async windowTopline(window: unknown): Promise<number | null> {
+    const value = await this.rpc.request<unknown>("nvim_exec_lua", [WINDOW_TOPLINE_LUA, [window]]);
+    return Number.isSafeInteger(value) ? (value as number) : null;
+  }
+
   private handleNotification(method: string, parameters: readonly unknown[]): void {
     if (method === "redraw") {
-      this.send({ type: "redraw", events: parameters });
+      updateGridWindows(parameters, this.gridWindows);
+      const pending = this.pendingWheelDelta;
+      this.redrawSendQueue = this.redrawSendQueue.then(async () => {
+        let events = parameters;
+        if (pending !== null && !pending.used && hasGridRedraw(events, pending.grid)) {
+          const delta = await pending.result;
+          pending.used = true;
+          if (delta !== null) {
+            events = addWheelDelta(events, pending.grid, pending.window, delta);
+          }
+          if (this.pendingWheelDelta === pending) {
+            this.pendingWheelDelta = null;
+          }
+        }
+        this.send({ type: "redraw", events });
+      });
       return;
     }
     if (method === "nvim_error_event") {
@@ -456,7 +596,11 @@ export function createNvimSession(socket: WebSocket, options: NvimSessionOptions
 }
 
 export const sessionInternals = {
+  addWheelDelta,
+  hasGridRedraw,
+  hasNativeGridDelta,
   parseApiMetadata,
   remainingInputAfterBytes,
+  updateGridWindows,
   writeNvimInput,
 };

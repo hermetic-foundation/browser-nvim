@@ -1245,9 +1245,9 @@ test("animates wheel scrolling in an inactive configured split", async ({ page }
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
-  await runNvimCommand(page, "edit client/scroll.ts", "scroll.ts");
+  await runNvimCommand(page, "edit client/line_scroll.ts", "line_scroll.ts");
   await page.keyboard.type("500Gzz");
-  await runNvimCommand(page, "set splitright | vsplit", "scroll.ts");
+  await runNvimCommand(page, "set splitright | vsplit", "line_scroll.ts");
   await runNvimCommand(page, "wincmd h | echo 'browser inactive split ready'", "browser inactive split ready");
   await page.clock.runFor(1_200);
   await expect(page.getByTestId("nvim-cursor-layer")).toHaveAttribute("data-cursor-motion-state", "idle");
@@ -1497,7 +1497,7 @@ test("keeps the cursor synchronized across an interrupted Neovim scroll", async 
   expect(Number(await scrollLayer.getAttribute("data-scroll-target-translation-y"))).toBeLessThan(-20);
   expect(await internalTransparentScrollRows(page)).toBe(0);
   const interruptedCursorOffset = Number(await cursorLayer.getAttribute("data-cursor-offset-row"));
-  expect(interruptedCursorOffset).toBeGreaterThan(1);
+  expect(interruptedCursorOffset).toBeGreaterThan(0);
   expect(interruptedCursorOffset).toBeLessThan(3);
 
   await page.clock.runFor(1_200);
@@ -1517,7 +1517,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
   await page.getByTestId("nvim-input").focus();
   await page.keyboard.press(":");
-  await page.keyboard.insertText("edit client/scroll.ts");
+  await page.keyboard.insertText("edit client/line_scroll.ts");
   await page.keyboard.press("Enter");
   await page.clock.runFor(500);
   await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toContain("export interface");

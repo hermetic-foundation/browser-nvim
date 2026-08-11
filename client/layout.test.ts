@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { NvimGridState } from "./grid";
-import { composedGridText, resolveGridLayouts, screenGridPoint } from "./layout";
+import { composedGridText, gridPointFromScreen, resolveGridLayouts, screenGridPoint } from "./layout";
 
 describe("multigrid layout resolution", () => {
   it("orders normal windows and recursively anchored floats back to front", () => {
@@ -36,6 +36,10 @@ describe("multigrid layout resolution", () => {
       column: 19.25,
     });
     expect(screenGridPoint(layouts, 4, 1, 3)).toEqual({ row: 8.5, column: 22.25 });
+    expect(gridPointFromScreen(layouts, 8, 20)).toEqual({ grid: 4, row: 0, column: 0 });
+    expect(gridPointFromScreen(layouts, 3, 8)).toEqual({ grid: 2, row: 1, column: 1 });
+    expect(gridPointFromScreen(layouts, 23, 79)).toEqual({ grid: 1, row: 23, column: 79 });
+    expect(gridPointFromScreen(layouts, 24, 80)).toBeNull();
   });
 
   it("excludes hidden, external, orphaned, and cyclicly anchored grids", () => {
