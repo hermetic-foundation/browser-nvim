@@ -2,7 +2,7 @@ import "./style.css";
 
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
-import { CanvasCursorDecorationAnimator, primaryCursorRowMove } from "./decoration";
+import { CanvasCursorDecorationAnimator, hasPrimaryCursorRowMove } from "./decoration";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import {
   CompositionInput,
@@ -389,13 +389,12 @@ async function start(): Promise<void> {
       const commits = redrawBatcher.push(message.events);
       for (const events of commits) {
         const scrollDecision = scrollTracker.observe(events);
-        const cursorDecorationMove =
+        const hasCursorDecorationMove =
           !scrollDecision.cancelAnimation &&
           scrollDecision.scroll === null &&
           scrollDecision.damage.length > 0 &&
-          scrollCanvas.dataset.scrollState === "idle"
-            ? primaryCursorRowMove(events, gridState.cursor)
-            : null;
+          scrollCanvas.dataset.scrollState === "idle" &&
+          hasPrimaryCursorRowMove(events, gridState.cursor);
         if (scrollDecision.cancelAnimation) {
           cursorDecorationAnimator.cancel();
           scrollAnimator.cancel();
@@ -408,11 +407,11 @@ async function start(): Promise<void> {
         } else {
           if (scrollCanvas.dataset.scrollState !== "idle") {
             cursorDecorationAnimator.cancel();
-          } else if (cursorDecorationMove !== null) {
+          } else if (hasCursorDecorationMove) {
             if (gridState.revision !== lastRenderedRevision) {
               renderPendingState();
             }
-            cursorDecorationAnimator.prepare(cursorDecorationMove, renderer.metrics);
+            cursorDecorationAnimator.prepare();
           }
           if (scrollDecision.damage.length > 0) {
             scrollAnimator.invalidate(scrollDecision.damage);
