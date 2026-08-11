@@ -400,7 +400,7 @@ async function start(): Promise<void> {
           scrollAnimator.cancel();
         } else if (scrollDecision.scroll !== null) {
           cursorDecorationAnimator.cancel();
-          if (gridState.revision !== lastRenderedRevision && !scrollAnimator.hasPendingAnimation) {
+          if (gridState.revision !== lastRenderedRevision) {
             renderPendingState();
           }
           const cursorDecorationRegions = scrollDecision.scroll.cursorDecorationRegions ?? [];

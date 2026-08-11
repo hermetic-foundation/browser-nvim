@@ -779,7 +779,7 @@ export function scrollDrawGeometry(
   };
 }
 
-/** Tiles the authoritative incoming pixels against an interrupted outgoing snapshot. */
+/** Tiles authoritative incoming rows against the translated source snapshot. */
 export function scrollIncomingDrawGeometry(
   scroll: GridScrollRegion,
   metrics: RendererMetrics,
@@ -802,7 +802,7 @@ export function scrollIncomingDrawGeometry(
   };
 }
 
-/** Fills the exposed edge of a translated stationary-region mask from the new viewport. */
+/** Fills the exposed edge of a translated stationary mask with correctly ordered destination rows. */
 export function scrollStationaryShadowDrawGeometry(
   scroll: GridScrollRegion,
   stationaryRegion: GridDamageRegion,
@@ -827,11 +827,7 @@ export function scrollStationaryShadowDrawGeometry(
   const shadowBottom =
     translationY > 0 ? stationary.clipY + stationary.clipHeight + translationY : stationary.clipY;
   const viewportBottom = viewport.clipY + viewport.clipHeight;
-  const destinationY = Math.max(
-    shadowTop,
-    viewport.clipY,
-    viewport.clipY + incoming.translationY,
-  );
+  const destinationY = Math.max(shadowTop, viewport.clipY, viewport.clipY + incoming.translationY);
   const destinationBottom = Math.min(
     shadowBottom,
     viewportBottom,
@@ -886,10 +882,6 @@ export class CanvasScrollAnimator {
   private viewportOffsetRows = 0;
   private metrics: RendererMetrics | null = null;
 
-  public get hasPendingAnimation(): boolean {
-    return this.pending !== null;
-  }
-
   public cursorViewportOffsetRows(cursor: GridCursor | null): number {
     return this.active !== null && cursorInScrollRegion(cursor, this.active.scroll)
       ? this.viewportOffsetRows
@@ -919,7 +911,6 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
-    this.overlayCanvas.dataset.scrollStationaryShadows = "[]";
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollFrameCount = "0";
@@ -946,7 +937,7 @@ export class CanvasScrollAnimator {
     }
   }
 
-  /** Refreshes the incoming strip when an ordinary redraw overlaps an active transition. */
+  /** Refreshes destination pixels when an ordinary redraw overlaps an active transition. */
   public invalidate(damage: readonly GridDamageRegion[]): void {
     const active = this.active;
     if (
@@ -983,13 +974,32 @@ export class CanvasScrollAnimator {
       }
       const rowDelta = this.pending.scroll.rowDelta + scroll.rowDelta;
       const target = this.pending.target - scroll.rowDelta;
+      if (rowDelta === 0) {
+        this.cancel();
+        return false;
+      }
       if (
-        rowDelta === 0 ||
         Math.abs(rowDelta) >= scroll.bottom - scroll.top ||
         Math.abs(target) >= scroll.bottom - scroll.top
       ) {
-        this.cancel();
-        return false;
+        const maskRegions = normalizedStationaryRegions([
+          ...this.pending.maskRegions,
+          ...(scroll.stationaryRegions ?? []),
+        ]);
+        this.pending = {
+          maskRegions,
+          position: 0,
+          scroll,
+          source: this.maskStationaryRegions(
+            sourceOverride ?? this.captureBase(),
+            { ...scroll, stationaryRegions: maskRegions },
+            metrics,
+          ),
+          target: -scroll.rowDelta,
+          velocity: this.pending.velocity,
+        };
+        this.overlayCanvas.dataset.scrollState = "pending";
+        return true;
       }
       this.pending = {
         ...this.pending,
@@ -1011,11 +1021,24 @@ export class CanvasScrollAnimator {
     let position = 0;
     let maskRegions = normalizedStationaryRegions(scroll.stationaryRegions ?? []);
     if (active !== null && sameRegion(active.scroll, scroll)) {
-      maskRegions = active.maskRegions;
-      source = active.source;
+      maskRegions = normalizedStationaryRegions([
+        ...active.maskRegions,
+        ...(scroll.stationaryRegions ?? []),
+      ]);
       target += active.target;
       velocity = active.velocity;
-      position = active.position;
+      if (Math.abs(target) >= scroll.bottom - scroll.top) {
+        source = this.maskStationaryRegions(
+          sourceOverride ?? this.captureBase(),
+          { ...scroll, stationaryRegions: maskRegions },
+          metrics,
+        );
+        position = 0;
+        target = -scroll.rowDelta;
+      } else {
+        source = active.source;
+        position = active.position;
+      }
       this.stopActive(false);
     } else {
       if (active !== null) {
@@ -1239,7 +1262,6 @@ export class CanvasScrollAnimator {
         incoming.height,
       );
     }
-    const stationaryShadows: ScrollStationaryShadowDrawGeometry[] = [];
     for (const stationaryRegion of active.maskRegions) {
       const shadow = scrollStationaryShadowDrawGeometry(
         active.scroll,
@@ -1249,7 +1271,6 @@ export class CanvasScrollAnimator {
         active.target,
       );
       if (shadow !== null) {
-        stationaryShadows.push(shadow);
         context.drawImage(
           active.stationaryFill,
           shadow.sourceX,
@@ -1263,8 +1284,7 @@ export class CanvasScrollAnimator {
         );
       }
     }
-    this.overlayCanvas.dataset.scrollStationaryShadows = JSON.stringify(stationaryShadows);
-    for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
+    for (const stationaryRegion of active.maskRegions) {
       const stationaryGeometry = scrollDrawGeometry(
         { ...stationaryRegion, rowDelta: active.scroll.rowDelta },
         metrics,
@@ -1311,7 +1331,6 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
-    this.overlayCanvas.dataset.scrollStationaryShadows = "[]";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     if (resetVelocity) {
       this.pending = null;

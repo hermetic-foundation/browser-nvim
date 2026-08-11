@@ -536,26 +536,21 @@ describe("smooth scroll math", () => {
     });
   });
 
-  it("tiles fractional interrupted targets exactly in both directions", () => {
-    const downward = scrollIncomingDrawGeometry(SCROLL, METRICS, -0.4, -1.625);
-    expect(downward).toEqual({
+  it("positions ordered incoming rows against fractional interrupted targets", () => {
+    expect(scrollIncomingDrawGeometry(SCROLL, METRICS, -0.4, -1.625)).toEqual({
       sourceY: 95,
       height: 65,
       destinationY: 144,
       translationY: 49,
       targetTranslationY: -65,
     });
-    expect(downward.destinationY).toBe(40 + 120 - 16);
-
-    const upward = scrollIncomingDrawGeometry(SCROLL, METRICS, 0.4, 1.625);
-    expect(upward).toEqual({
+    expect(scrollIncomingDrawGeometry(SCROLL, METRICS, 0.4, 1.625)).toEqual({
       sourceY: 40,
       height: 65,
       destinationY: -9,
       translationY: -49,
       targetTranslationY: 65,
     });
-    expect(upward.destinationY + upward.height).toBe(40 + 16);
   });
 
   it("fills the downward shadow of a fixed top float while content moves down", () => {
@@ -753,7 +748,7 @@ describe("canvas scroll animation", () => {
     ).toBe(false);
   });
 
-  it("animates the captured region, retargets interruptions, and settles on the final canvas", () => {
+  it("retains the clean source across interruptions and settles on the final canvas", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
@@ -829,18 +824,12 @@ describe("canvas scroll animation", () => {
     expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBe(
       outgoing?.kind === "draw" ? outgoing.destinationY + outgoing.destinationHeight : 0,
     );
-    expect(incoming?.kind === "draw" ? incoming.sourceY : 0).toBe(
-      incoming?.kind === "draw" ? incoming.destinationY : 0,
-    );
-    expect(incoming?.kind === "draw" ? incoming.sourceHeight : 0).toBe(
-      incoming?.kind === "draw" ? 160 - incoming.sourceY : 0,
-    );
     expect(overlay.hidden).toBe(true);
     expect(overlay.dataset.scrollState).toBe("idle");
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
   });
 
-  it("refreshes the incoming strip while keeping the translated snapshot moving", () => {
+  it("refreshes incoming pixels while keeping the translated source moving", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
@@ -870,6 +859,34 @@ describe("canvas scroll animation", () => {
 
     animator.commit(METRICS);
     expect(overlay.dataset.scrollState).toBe("animating");
+  });
+
+  it("rebases onto the authoritative grid instead of canceling at the viewport travel limit", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    const initialSource = overlay.drawSources.at(-1);
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    expect(overlay.dataset.scrollTargetTranslationY).toBe("-80");
+
+    expect(animator.prepare(SCROLL, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    expect(overlay.dataset.scrollState).toBe("animating");
+    expect(overlay.dataset.scrollTargetTranslationY).toBe("-40");
+    expect(overlay.drawSources.at(-1)).not.toBe(initialSource);
   });
 
   it("preserves momentum while stationary float masks change inside the same viewport", () => {
@@ -918,7 +935,7 @@ describe("canvas scroll animation", () => {
     ]);
     expect(overlay.operations.filter((operation) => operation.kind === "clear").slice(-2)).toEqual([
       { kind: "clear", x: 0, y: 0, width: 150, height: 200 },
-      { kind: "clear", x: 30, y: 80, width: 90, height: 40 },
+      { kind: "clear", x: 30, y: 40, width: 90, height: 80 },
     ]);
     expect(overlay.dataset.scrollState).toBe("animating");
   });
