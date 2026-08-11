@@ -12,6 +12,7 @@ interface RedrawProtocolTrace {
   readonly gridScrollObserved: boolean;
   readonly semanticGeometryBlocked: boolean;
   readonly semanticGeometryObserved: boolean;
+  readonly stationaryRegionSets: readonly string[];
 }
 
 interface SemanticMoveResult {
@@ -89,6 +90,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
     let gridScrollObserved = false;
     let semanticGeometryBlocked = false;
     let semanticGeometryObserved = false;
+    const stationaryRegionSets: string[] = [];
 
     for (const events of messages) {
       const hasGridScroll = events.some((event) => Array.isArray(event) && event[0] === "grid_scroll");
@@ -104,6 +106,9 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
             semanticDeltas.push(delta);
             semanticGeometryBlocked ||= parameters?.[8] === "browser.nvim.viewport-geometry-blocked";
             semanticGeometryObserved ||= parameters?.[8] === "browser.nvim.viewport-geometry";
+            if (parameters?.[8] === "browser.nvim.viewport-geometry" && Array.isArray(parameters[13])) {
+              stationaryRegionSets.push(JSON.stringify(parameters[13]));
+            }
           }
         }
       }
@@ -115,6 +120,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
       gridScrollObserved,
       semanticGeometryBlocked,
       semanticGeometryObserved,
+      stationaryRegionSets,
     };
   });
 }
@@ -1181,6 +1187,51 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   const finalContentTravel = (contentBeforeScroll.minY ?? 0) - (contentAfterScroll.minY ?? 0);
   expect(Math.abs(finalContentTravel - 3 * 20 * contentAfterScroll.pixelRatio)).toBeLessThanOrEqual(2);
   expect(await compositeColorBand(page, { blue: 255, green: 255, red: 0 })).toEqual(floatBeforeScroll);
+});
+
+test("preserves configured scroll momentum while a stationary float mask moves", async ({ page }) => {
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 680, height: 580 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+  await configureSyntheticFullRepaintScrolling(page);
+  await page.keyboard.type("100Gzz");
+  await page.clock.runFor(1_200);
+  await runNvimCommand(
+    page,
+    "lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{'moving context'}); local w=vim.api.nvim_open_win(b,false,{relative='editor',row=3,col=8,width=18,height=1,border='single',style='minimal'}); _G.browser_moving_context=w; local g=vim.api.nvim_create_augroup('browser-moving-context',{clear=true}); vim.api.nvim_create_autocmd('CursorMoved',{group=g,callback=function() if vim.api.nvim_win_is_valid(w) then local row=3+(vim.api.nvim_win_get_cursor(0)[1]%2); vim.api.nvim_win_set_config(w,{relative='editor',row=row,col=8,width=18,height=1}) end end})",
+    "browser-moving-context",
+  );
+  await page.clock.runFor(1_200);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const animationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  const first = await moveUntilSemanticScroll(page, "ArrowDown", 20);
+  expect(first.trace.semanticGeometryObserved).toBe(true);
+  expect(first.trace.stationaryRegionSets.length).toBeGreaterThan(0);
+  await page.clock.runFor(40);
+  const firstFrame = await scrollLayerPixels(page);
+  expect(firstFrame.offset).toBeLessThan(0);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
+
+  await clearRedrawTrace(page);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(1);
+  await page.clock.runFor(20);
+  const secondTrace = await readRedrawTrace(page);
+  expect(secondTrace.stationaryRegionSets.length).toBeGreaterThan(0);
+  expect(secondTrace.stationaryRegionSets.at(-1)).not.toBe(first.trace.stationaryRegionSets.at(-1));
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 2));
+  const secondFrame = await scrollLayerPixels(page);
+  expect(Number((await scrollLayer.getAttribute("data-scroll-velocity")) ?? "0")).toBeLessThan(0);
+  expect(secondFrame.offset).toBeLessThanOrEqual(0);
+  expect(secondFrame.nonTransparentPixels).toBeGreaterThan(0);
 });
 
 test("animates synthetic semantic scrolling when a visible float is outside the viewport", async ({ page }) => {

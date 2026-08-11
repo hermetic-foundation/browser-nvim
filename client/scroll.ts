@@ -108,27 +108,50 @@ function isInteger(value: unknown): value is number {
 }
 
 function sameRegion(left: GridScrollRegion, right: GridScrollRegion): boolean {
-  const leftStationary = left.stationaryRegions ?? [];
-  const rightStationary = right.stationaryRegions ?? [];
   return (
     left.grid === right.grid &&
     left.top === right.top &&
     left.bottom === right.bottom &&
     left.left === right.left &&
-    left.right === right.right &&
-    leftStationary.length === rightStationary.length &&
-    leftStationary.every((region, index) => {
-      const other = rightStationary[index];
-      return (
-        other !== undefined &&
-        region.grid === other.grid &&
-        region.top === other.top &&
-        region.bottom === other.bottom &&
-        region.left === other.left &&
-        region.right === other.right
-      );
-    })
+    left.right === right.right
   );
+}
+
+function mergedStationaryRegions(
+  left: GridScrollRegion,
+  right: GridScrollRegion,
+): readonly GridDamageRegion[] {
+  const regions = new Map<string, GridDamageRegion>();
+  for (const region of [...(left.stationaryRegions ?? []), ...(right.stationaryRegions ?? [])]) {
+    regions.set(
+      `${String(region.grid)}:${String(region.top)}:${String(region.bottom)}:${String(region.left)}:${String(region.right)}`,
+      region,
+    );
+  }
+  return [...regions.values()].sort(
+    (leftRegion, rightRegion) =>
+      leftRegion.grid - rightRegion.grid ||
+      leftRegion.top - rightRegion.top ||
+      leftRegion.bottom - rightRegion.bottom ||
+      leftRegion.left - rightRegion.left ||
+      leftRegion.right - rightRegion.right,
+  );
+}
+
+function withMergedStationaryRegions(
+  scroll: GridScrollRegion,
+  other: GridScrollRegion,
+): GridScrollRegion {
+  const stationaryRegions = mergedStationaryRegions(scroll, other);
+  const viewport = {
+    grid: scroll.grid,
+    top: scroll.top,
+    bottom: scroll.bottom,
+    left: scroll.left,
+    right: scroll.right,
+    rowDelta: scroll.rowDelta,
+  };
+  return stationaryRegions.length === 0 ? viewport : { ...viewport, stationaryRegions };
 }
 
 function cursorInScrollRegion(cursor: GridCursor | null, scroll: GridScrollRegion): boolean {
@@ -191,7 +214,10 @@ function mergeScroll(effect: MutableScrollEffect, scroll: GridScrollRegion): voi
     effect.invalid = true;
     return;
   }
-  effect.scroll = { ...effect.scroll, rowDelta };
+  effect.scroll = {
+    ...withMergedStationaryRegions(effect.scroll, scroll),
+    rowDelta,
+  };
 }
 
 function parsePrimaryScroll(parameters: readonly unknown[]): GridScrollRegion | "invalid" | null {
@@ -710,6 +736,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.hidden = true;
     this.overlayCanvas.dataset.scrollState = "idle";
     this.overlayCanvas.dataset.scrollOffset = "0";
+    this.overlayCanvas.dataset.scrollVelocity = "0";
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
@@ -738,7 +765,7 @@ export class CanvasScrollAnimator {
     }
   }
 
-  /** Refreshes the animation target when an ordinary redraw overlaps it. */
+  /** Refreshes the incoming strip when an ordinary redraw overlaps an active transition. */
   public invalidate(damage: readonly GridDamageRegion[]): void {
     const active = this.active;
     if (
@@ -781,7 +808,10 @@ export class CanvasScrollAnimator {
       }
       this.pending = {
         ...this.pending,
-        scroll: { ...scroll, rowDelta },
+        scroll: {
+          ...withMergedStationaryRegions(scroll, this.pending.scroll),
+          rowDelta,
+        },
         target,
       };
       this.overlayCanvas.dataset.scrollState = "pending";
@@ -792,8 +822,10 @@ export class CanvasScrollAnimator {
     let source: HTMLCanvasElement;
     let target = -scroll.rowDelta;
     let velocity = 0;
+    let preparedScroll = scroll;
     if (active !== null && sameRegion(active.scroll, scroll)) {
-      source = this.captureComposite(scroll, metrics);
+      preparedScroll = withMergedStationaryRegions(scroll, active.scroll);
+      source = this.captureComposite(preparedScroll, metrics);
       target += active.target - active.position;
       velocity = active.velocity;
       this.stopActive(false);
@@ -807,7 +839,7 @@ export class CanvasScrollAnimator {
       this.cancel();
       return false;
     }
-    this.pending = { source, scroll, target, velocity };
+    this.pending = { source, scroll: preparedScroll, target, velocity };
     this.overlayCanvas.dataset.scrollState = "pending";
     return true;
   }
@@ -854,6 +886,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollAnimationCount = String(animationCount);
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollRowDelta = String(pending.scroll.rowDelta);
+    this.overlayCanvas.dataset.scrollVelocity = pending.velocity.toFixed(4);
     this.drawActive(metrics);
     this.overlayCanvas.dataset.scrollState = "animating";
     this.frameHandle = this.driver.requestFrame((timestamp) => this.step(timestamp, metrics));
@@ -880,10 +913,6 @@ export class CanvasScrollAnimator {
     return this.maskStationaryRegions(source, scroll, metrics);
   }
 
-  private captureMaskedBase(scroll: GridScrollRegion, metrics: RendererMetrics): HTMLCanvasElement {
-    return this.maskStationaryRegions(this.captureBase(), scroll, metrics);
-  }
-
   private captureBase(): HTMLCanvasElement {
     const source = this.overlayCanvas.ownerDocument.createElement("canvas");
     source.width = this.baseCanvas.width;
@@ -894,6 +923,10 @@ export class CanvasScrollAnimator {
     }
     context.drawImage(this.baseCanvas, 0, 0);
     return source;
+  }
+
+  private captureMaskedBase(scroll: GridScrollRegion, metrics: RendererMetrics): HTMLCanvasElement {
+    return this.maskStationaryRegions(this.captureBase(), scroll, metrics);
   }
 
   /** Removes composited float pixels before a captured grid is translated. */
@@ -932,6 +965,7 @@ export class CanvasScrollAnimator {
     const next = advanceCriticalSpring(active, active.target, deltaSeconds);
     active.position = next.position;
     active.velocity = next.velocity;
+    this.overlayCanvas.dataset.scrollVelocity = active.velocity.toFixed(4);
     active.frameCount += 1;
     this.drawActive(metrics, true);
 
@@ -955,6 +989,11 @@ export class CanvasScrollAnimator {
     }
     const geometry = scrollDrawGeometry(active.scroll, metrics, active.position);
     const incomingGeometry = scrollDrawGeometry(active.scroll, metrics, active.position - active.target);
+    const incomingRows = Math.abs(active.scroll.rowDelta);
+    const incomingTopRow = active.scroll.rowDelta > 0 ? active.scroll.bottom - incomingRows : active.scroll.top;
+    const incomingBottomRow = incomingTopRow + incomingRows;
+    const incomingTop = Math.round(incomingTopRow * metrics.lineHeight * metrics.pixelRatio);
+    const incomingBottom = Math.round(incomingBottomRow * metrics.lineHeight * metrics.pixelRatio);
     const context = this.context;
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
@@ -975,14 +1014,14 @@ export class CanvasScrollAnimator {
     );
     context.drawImage(
       active.destination,
-      incomingGeometry.clipX,
-      incomingGeometry.clipY,
-      incomingGeometry.clipWidth,
-      incomingGeometry.clipHeight,
-      incomingGeometry.clipX,
-      incomingGeometry.clipY + incomingGeometry.translationY,
-      incomingGeometry.clipWidth,
-      incomingGeometry.clipHeight,
+      geometry.clipX,
+      incomingTop,
+      geometry.clipWidth,
+      incomingBottom - incomingTop,
+      geometry.clipX,
+      incomingTop + incomingGeometry.translationY,
+      geometry.clipWidth,
+      incomingBottom - incomingTop,
     );
     for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
       const stationaryGeometry = scrollDrawGeometry(
@@ -1026,6 +1065,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.hidden = true;
     this.overlayCanvas.dataset.scrollState = "idle";
     this.overlayCanvas.dataset.scrollOffset = "0";
+    this.overlayCanvas.dataset.scrollVelocity = "0";
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";

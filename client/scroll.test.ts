@@ -717,13 +717,13 @@ describe("canvas scroll animation", () => {
       {
         kind: "draw",
         sourceX: 30,
-        sourceY: 40,
+        sourceY: 120,
         sourceWidth: 90,
-        sourceHeight: 120,
+        sourceHeight: 40,
         destinationX: 30,
-        destinationY: 80,
+        destinationY: 160,
         destinationWidth: 90,
-        destinationHeight: 120,
+        destinationHeight: 40,
       },
     ]);
 
@@ -751,13 +751,13 @@ describe("canvas scroll animation", () => {
         (outgoing?.kind === "draw" ? outgoing.destinationY - 40 : 0) - (-2 - firstOffset) * 40,
       ),
     ).toBeLessThan(1);
-    expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBeCloseTo(40, 0);
+    expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBeCloseTo(120, 0);
     expect(overlay.hidden).toBe(true);
     expect(overlay.dataset.scrollState).toBe("idle");
     expect(Number(overlay.dataset.lastScrollFrameCount)).toBeGreaterThan(1);
   });
 
-  it("keeps redraw target updates moving across cursor-independent redraws", () => {
+  it("refreshes the incoming strip while keeping the translated snapshot moving", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
@@ -786,6 +786,48 @@ describe("canvas scroll animation", () => {
     expect(overlay.dataset.scrollState).toBe("animating");
 
     animator.commit(METRICS);
+    expect(overlay.dataset.scrollState).toBe("animating");
+  });
+
+  it("preserves momentum while stationary float masks change inside the same viewport", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const driver = new FakeAnimationDriver();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      driver,
+    );
+    const first = {
+      ...SCROLL,
+      stationaryRegions: [{ grid: 1, top: 1, bottom: 2, left: 2, right: 8 }],
+    };
+    const second = {
+      ...SCROLL,
+      stationaryRegions: [{ grid: 1, top: 2, bottom: 3, left: 2, right: 8 }],
+    };
+    animator.resize();
+    animator.commit(METRICS);
+    expect(animator.prepare(first, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    driver.runNext(100);
+    expect(Number(overlay.dataset.scrollOffset)).toBeLessThan(0);
+
+    expect(animator.prepare(second, METRICS)).toBe(true);
+    animator.commit(METRICS);
+    expect(overlay.dataset.scrollAnimationCount).toBe("2");
+    expect(Number(overlay.dataset.scrollVelocity)).toBeLessThan(0);
+    driver.runNext(116);
+    expect(Number(overlay.dataset.scrollOffset)).toBeLessThan(0);
+
+    const rebasedSource = overlay.drawSources.at(-1) as unknown as FakeCanvas;
+    expect(rebasedSource.operations.filter((operation) => operation.kind === "clear")).toEqual([
+      { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
+      { kind: "clear", x: 30, y: 80, width: 90, height: 40 },
+    ]);
     expect(overlay.dataset.scrollState).toBe("animating");
   });
 
