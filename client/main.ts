@@ -2,7 +2,7 @@ import "./style.css";
 
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
-import { CanvasCursorDecorationAnimator, hasPrimaryCursorRowMove } from "./decoration";
+import { CanvasCursorDecorationAnimator, primaryCursorRowMove } from "./decoration";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import {
   CompositionInput,
@@ -393,8 +393,9 @@ async function start(): Promise<void> {
           !scrollDecision.cancelAnimation &&
           scrollDecision.scroll === null &&
           scrollDecision.damage.length > 0 &&
-          scrollCanvas.dataset.scrollState === "idle" &&
-          hasPrimaryCursorRowMove(events, gridState.cursor);
+          scrollCanvas.dataset.scrollState === "idle"
+            ? primaryCursorRowMove(events, gridState.cursor)
+            : null;
         if (scrollDecision.cancelAnimation) {
           cursorDecorationAnimator.cancel();
           scrollAnimator.cancel();
@@ -407,11 +408,11 @@ async function start(): Promise<void> {
         } else {
           if (scrollCanvas.dataset.scrollState !== "idle") {
             cursorDecorationAnimator.cancel();
-          } else if (cursorDecorationMove) {
+          } else if (cursorDecorationMove !== null) {
             if (gridState.revision !== lastRenderedRevision) {
               renderPendingState();
             }
-            cursorDecorationAnimator.prepare();
+            cursorDecorationAnimator.prepare(cursorDecorationMove, renderer.metrics);
           }
           if (scrollDecision.damage.length > 0) {
             scrollAnimator.invalidate(scrollDecision.damage);

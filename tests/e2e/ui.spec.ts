@@ -358,81 +358,6 @@ async function compositeColorBand(page: Page, color: ProbeColor): Promise<ColorB
   }, color);
 }
 
-interface CompositeSnapshot {
-  readonly hash: number;
-  readonly nonTransparentPixels: number;
-  readonly samples: readonly (readonly [number, number, number, number])[];
-}
-
-async function compositeSnapshot(
-  page: Page,
-  samplePoints: readonly { readonly x: number; readonly y: number }[] = [],
-): Promise<CompositeSnapshot> {
-  return page.locator("#editor-frame").evaluate((frame: HTMLElement, points) => {
-    const canvases = [...frame.querySelectorAll("canvas")].filter(
-      (canvas) => getComputedStyle(canvas).display !== "none",
-    );
-    const base = canvases.find((canvas) => canvas.getAttribute("data-testid") === "nvim-grid");
-    if (base === undefined) {
-      throw new Error("The editor has no base canvas");
-    }
-    const composite = document.createElement("canvas");
-    composite.width = base.width;
-    composite.height = base.height;
-    const context = composite.getContext("2d");
-    if (context === null) {
-      throw new Error("Canvas 2D rendering is unavailable");
-    }
-    const bounds = base.getBoundingClientRect();
-    const pixelRatio = base.width / bounds.width;
-    const ordered = canvases
-      .map((canvas, index) => ({
-        canvas,
-        index,
-        zIndex: Number.parseInt(getComputedStyle(canvas).zIndex, 10) || 0,
-      }))
-      .sort((left, right) => left.zIndex - right.zIndex || left.index - right.index);
-    for (const { canvas } of ordered) {
-      const style = getComputedStyle(canvas);
-      const matrix = style.transform === "none" ? new DOMMatrix() : new DOMMatrix(style.transform);
-      context.save();
-      context.globalAlpha = Number.parseFloat(style.opacity);
-      context.drawImage(canvas, matrix.m41 * pixelRatio, matrix.m42 * pixelRatio);
-      context.restore();
-    }
-
-    const pixels = context.getImageData(0, 0, composite.width, composite.height).data;
-    let hash = 2_166_136_261;
-    let nonTransparentPixels = 0;
-    for (let index = 0; index < pixels.length; index += 4) {
-      const alpha = pixels[index + 3] ?? 0;
-      if (alpha !== 0) {
-        nonTransparentPixels += 1;
-      }
-      hash ^= pixels[index] ?? 0;
-      hash = Math.imul(hash, 16_777_619);
-      hash ^= pixels[index + 1] ?? 0;
-      hash = Math.imul(hash, 16_777_619);
-      hash ^= pixels[index + 2] ?? 0;
-      hash = Math.imul(hash, 16_777_619);
-      hash ^= alpha;
-      hash = Math.imul(hash, 16_777_619);
-    }
-    const samples = points.map(({ x, y }) => {
-      const clampedX = Math.max(0, Math.min(composite.width - 1, Math.round(x)));
-      const clampedY = Math.max(0, Math.min(composite.height - 1, Math.round(y)));
-      const index = (clampedY * composite.width + clampedX) * 4;
-      return [
-        pixels[index] ?? 0,
-        pixels[index + 1] ?? 0,
-        pixels[index + 2] ?? 0,
-        pixels[index + 3] ?? 0,
-      ] as const;
-    });
-    return { hash: hash >>> 0, nonTransparentPixels, samples };
-  }, samplePoints);
-}
-
 test("renders and controls Neovim through the browser UI", async ({ context, page, request }) => {
   await page.goto("/");
 
@@ -742,41 +667,32 @@ test("animates ordinary cursor movement in the synthetic full-repaint fixture", 
     (await cursorDecorationLayer.getAttribute("data-cursor-decoration-opacity")) ?? "0",
   );
   expect(initialDecorationFrameCount).toBeGreaterThan(0);
-  expect(initialDecorationOpacity).toBeGreaterThan(0);
-  expect(initialDecorationOpacity).toBeLessThan(1);
+  expect(initialDecorationOpacity).toBe(1);
 
-  const departingCursorLine = await colorBand(page, "nvim-cursor-decoration-layer", {
+  const movingCursorLine = await colorBand(page, "nvim-cursor-decoration-layer", {
     blue: 0,
     green: 0,
     red: 255,
   });
-  const departingCursorLineNumber = await colorBand(page, "nvim-cursor-decoration-layer", {
+  const movingCursorLineNumber = await colorBand(page, "nvim-cursor-decoration-layer", {
     blue: 255,
     green: 255,
     red: 0,
   });
   const destinationCursorLine = await colorBand(page, "nvim-grid", { blue: 0, green: 0, red: 255 });
   const destinationCursorLineNumber = await colorBand(page, "nvim-grid", { blue: 255, green: 255, red: 0 });
-  expect(departingCursorLine.count).toBeGreaterThan(100);
-  expect(departingCursorLine.minY).toBe(initialCursorLine.minY);
-  expect(departingCursorLine.maxY).toBe(initialCursorLine.maxY);
-  expect(departingCursorLineNumber.count).toBeGreaterThan(10);
-  expect(departingCursorLineNumber.minY).toBe(initialCursorLineNumber.minY);
+  expect(movingCursorLine.count).toBeGreaterThan(100);
+  expect(movingCursorLine.minY).toBeGreaterThan(initialCursorLine.minY ?? 0);
+  expect(movingCursorLine.minY).toBeLessThan(destinationCursorLine.minY ?? 0);
+  expect(movingCursorLineNumber.count).toBeGreaterThan(10);
+  expect(movingCursorLineNumber.minY).toBe(movingCursorLine.minY);
   expect(destinationCursorLine.count).toBeGreaterThan(100);
-  expect(destinationCursorLine.minY).toBeGreaterThan(departingCursorLine.maxY ?? 0);
+  expect(destinationCursorLine.minY).toBeGreaterThan(initialCursorLine.maxY ?? 0);
   expect(destinationCursorLineNumber.count).toBeGreaterThan(10);
   expect(destinationCursorLineNumber.minY).toBe(destinationCursorLine.minY);
-
-  const cursorLineSampleX = (initialCursorLine.maxX ?? 2) - 2;
-  const departingCursorLineSampleY =
-    ((departingCursorLine.minY ?? 0) + (departingCursorLine.maxY ?? 0)) / 2;
-  const destinationCursorLineSampleY =
-    ((destinationCursorLine.minY ?? 0) + (destinationCursorLine.maxY ?? 0)) / 2;
-  const initialComposite = await compositeSnapshot(page, [
-    { x: cursorLineSampleX, y: departingCursorLineSampleY },
-    { x: cursorLineSampleX, y: destinationCursorLineSampleY },
-  ]);
-  expect(initialComposite.nonTransparentPixels).toBeGreaterThan(0);
+  const initialCompositeCursorLine = await compositeColorBand(page, { blue: 0, green: 0, red: 255 });
+  expect(initialCompositeCursorLine.minY).toBe(movingCursorLine.minY);
+  expect(initialCompositeCursorLine.maxY).toBe(movingCursorLine.maxY);
 
   await page.clock.runFor(60);
   const movingDownFrame = await cursorMotionSnapshot(page);
@@ -788,19 +704,18 @@ test("animates ordinary cursor movement in the synthetic full-repaint fixture", 
   const movingDecorationFrameCount = Number(
     (await cursorDecorationLayer.getAttribute("data-cursor-decoration-frame-count")) ?? "0",
   );
-  const movingDecorationOpacity = Number(
-    (await cursorDecorationLayer.getAttribute("data-cursor-decoration-opacity")) ?? "0",
-  );
   expect(movingDecorationFrameCount).toBeGreaterThan(initialDecorationFrameCount);
-  expect(movingDecorationOpacity).toBeGreaterThan(0);
-  expect(movingDecorationOpacity).toBeLessThan(initialDecorationOpacity);
-  const movingComposite = await compositeSnapshot(page, [
-    { x: cursorLineSampleX, y: departingCursorLineSampleY },
-    { x: cursorLineSampleX, y: destinationCursorLineSampleY },
-  ]);
-  expect(movingComposite.hash).not.toBe(initialComposite.hash);
-  expect(movingComposite.samples[0]?.[0] ?? 0).toBeLessThan(initialComposite.samples[0]?.[0] ?? 0);
-  expect(movingComposite.samples[1]?.[0] ?? 0).toBeGreaterThan(initialComposite.samples[1]?.[0] ?? 0);
+  expect(Number((await cursorDecorationLayer.getAttribute("data-cursor-decoration-opacity")) ?? "0")).toBe(1);
+  const laterMovingCursorLine = await colorBand(page, "nvim-cursor-decoration-layer", {
+    blue: 0,
+    green: 0,
+    red: 255,
+  });
+  expect(laterMovingCursorLine.minY).toBeGreaterThan(movingCursorLine.minY ?? 0);
+  expect(laterMovingCursorLine.minY).toBeLessThan(destinationCursorLine.minY ?? 0);
+  const laterCompositeCursorLine = await compositeColorBand(page, { blue: 0, green: 0, red: 255 });
+  expect(laterCompositeCursorLine.minY).toBe(laterMovingCursorLine.minY);
+  expect(laterCompositeCursorLine.maxY).toBe(laterMovingCursorLine.maxY);
 
   await clearRedrawTrace(page);
   await page.keyboard.press("ArrowUp");
