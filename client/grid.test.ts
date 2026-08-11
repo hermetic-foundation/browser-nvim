@@ -364,4 +364,86 @@ describe("NvimGridState", () => {
     expect(state.revision).toBe(2);
     expect(state.primaryGrid).toBeNull();
   });
+
+  it("tracks multigrid window geometry, viewport metadata, margins, and visibility", () => {
+    const state = new NvimGridState();
+    const window = { handle: 1000 };
+
+    state.applyRedraw([
+      ["grid_resize", [2, 40, 12]],
+      ["win_pos", [2, window, 3, 7, 40, 12]],
+      ["win_viewport", [2, window, 20, 32, 24, 8, 200, 3]],
+      ["win_viewport_margins", [2, window, 1, 2, 3, 4]],
+      ["flush", []],
+    ]);
+
+    expect(state.snapshot().placements.get(2)).toEqual({
+      kind: "window",
+      grid: 2,
+      window,
+      row: 3,
+      column: 7,
+      width: 40,
+      height: 12,
+      hidden: false,
+      margins: { top: 1, bottom: 2, left: 3, right: 4 },
+      viewport: {
+        window,
+        topline: 20,
+        bottomline: 32,
+        cursorLine: 24,
+        cursorColumn: 8,
+        lineCount: 200,
+        scrollDelta: 3,
+      },
+    });
+
+    state.applyRedraw([["win_hide", [2]], ["flush", []]]);
+    expect(state.snapshot().placements.get(2)?.hidden).toBe(true);
+
+    state.applyRedraw([["win_pos", [2, window, 4, 8, 40, 12]], ["flush", []]]);
+    expect(state.snapshot().placements.get(2)).toMatchObject({
+      kind: "window",
+      row: 4,
+      column: 8,
+      hidden: false,
+      margins: { top: 1, bottom: 2, left: 3, right: 4 },
+      viewport: { topline: 20, scrollDelta: 3 },
+    });
+
+    state.applyRedraw([["win_close", [2]], ["flush", []]]);
+    expect(state.snapshot().placements.has(2)).toBe(false);
+  });
+
+  it("models float, message, and external placements and forgets destroyed grids", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [3, 20, 5], [4, 80, 3], [5, 10, 2]],
+      ["win_float_pos", [3, 1001, "SE", 2, 8.5, 30.25, true, 75]],
+      ["msg_set_pos", [4, 21, true, "-"]],
+      ["win_external_pos", [5, 1002]],
+      ["flush", []],
+    ]);
+
+    const placements = state.snapshot().placements;
+    expect(placements.get(3)).toMatchObject({
+      kind: "float",
+      anchor: "SE",
+      anchorGrid: 2,
+      anchorRow: 8.5,
+      anchorColumn: 30.25,
+      focusable: true,
+      zIndex: 75,
+    });
+    expect(placements.get(4)).toMatchObject({
+      kind: "message",
+      row: 21,
+      scrolled: true,
+      separatorCharacter: "-",
+    });
+    expect(placements.get(5)).toMatchObject({ kind: "external", window: 1002 });
+
+    state.applyRedraw([["grid_destroy", [3]], ["flush", []]]);
+    expect(state.snapshot().placements.has(3)).toBe(false);
+  });
 });

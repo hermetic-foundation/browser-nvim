@@ -53,6 +53,66 @@ export interface GridSnapshot {
   readonly text: string;
 }
 
+export interface GridViewportMargins {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
+export interface GridViewport {
+  readonly window: unknown;
+  readonly topline: number;
+  readonly bottomline: number;
+  readonly cursorLine: number;
+  readonly cursorColumn: number;
+  readonly lineCount: number;
+  readonly scrollDelta: number | null;
+}
+
+interface GridPlacementBase {
+  readonly grid: number;
+  readonly window: unknown;
+  readonly hidden: boolean;
+  readonly margins: GridViewportMargins;
+  readonly viewport: GridViewport | null;
+}
+
+export interface NormalGridPlacement extends GridPlacementBase {
+  readonly kind: "window";
+  readonly row: number;
+  readonly column: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface FloatGridPlacement extends GridPlacementBase {
+  readonly kind: "float";
+  readonly anchor: "NW" | "NE" | "SW" | "SE";
+  readonly anchorGrid: number;
+  readonly anchorRow: number;
+  readonly anchorColumn: number;
+  readonly focusable: boolean;
+  readonly zIndex: number;
+}
+
+export interface ExternalGridPlacement extends GridPlacementBase {
+  readonly kind: "external";
+}
+
+export interface MessageGridPlacement extends GridPlacementBase {
+  readonly kind: "message";
+  readonly row: number;
+  readonly scrolled: boolean;
+  readonly separatorCharacter: string;
+}
+
+export type GridPlacement =
+  | NormalGridPlacement
+  | FloatGridPlacement
+  | ExternalGridPlacement
+  | MessageGridPlacement;
+
 export interface DefaultColors {
   readonly foreground: number;
   readonly background: number;
@@ -132,6 +192,7 @@ export interface GridCursor {
 export interface NvimUiSnapshot {
   readonly revision: number;
   readonly grids: ReadonlyMap<number, GridSnapshot>;
+  readonly placements: ReadonlyMap<number, GridPlacement>;
   readonly primaryGrid: GridSnapshot | null;
   readonly primaryText: string;
   readonly highlights: ReadonlyMap<number, HighlightDefinition>;
@@ -159,10 +220,17 @@ interface MutableGrid {
 }
 
 const EMPTY_CELL: GridCell = Object.freeze({ text: " ", highlightId: 0, continuation: false });
+const EMPTY_VIEWPORT_MARGINS: GridViewportMargins = Object.freeze({
+  top: 0,
+  bottom: 0,
+  left: 0,
+  right: 0,
+});
 
 export class NvimGridState {
   private readonly mutableGrids = new Map<number, MutableGrid>();
   private readonly mutableHighlights = new Map<number, HighlightDefinition>();
+  private readonly mutablePlacements = new Map<number, GridPlacement>();
   private currentRevision = 0;
   private currentDefaultColors: DefaultColors | null = null;
   private currentCursor: GridCursor | null = null;
@@ -295,6 +363,7 @@ export class NvimGridState {
     return {
       revision: this.currentRevision,
       grids,
+      placements: new Map(this.mutablePlacements),
       primaryGrid,
       primaryText: primaryGrid?.text ?? "",
       highlights: new Map(this.mutableHighlights),
@@ -326,6 +395,30 @@ export class NvimGridState {
         break;
       case "grid_destroy":
         this.applyGridDestroy(parameters);
+        break;
+      case "win_pos":
+        this.applyWindowPosition(parameters);
+        break;
+      case "win_float_pos":
+        this.applyFloatPosition(parameters);
+        break;
+      case "win_external_pos":
+        this.applyExternalPosition(parameters);
+        break;
+      case "win_hide":
+        this.applyWindowHidden(parameters);
+        break;
+      case "win_close":
+        this.applyWindowClose(parameters);
+        break;
+      case "msg_set_pos":
+        this.applyMessagePosition(parameters);
+        break;
+      case "win_viewport":
+        this.applyViewport(parameters);
+        break;
+      case "win_viewport_margins":
+        this.applyViewportMargins(parameters);
         break;
       case "grid_line":
         this.applyGridLine(parameters);
@@ -445,9 +538,182 @@ export class NvimGridState {
       return;
     }
     this.mutableGrids.delete(id);
+    this.mutablePlacements.delete(id);
     if (this.currentCursor?.grid === id) {
       this.currentCursor = null;
     }
+  }
+
+  private placementMetadata(grid: number): Pick<GridPlacementBase, "margins" | "viewport"> {
+    const previous = this.mutablePlacements.get(grid);
+    return {
+      margins: previous?.margins ?? EMPTY_VIEWPORT_MARGINS,
+      viewport: previous?.viewport ?? null,
+    };
+  }
+
+  private applyWindowPosition(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const row = nonNegativeInteger(parameters[2]);
+    const column = nonNegativeInteger(parameters[3]);
+    const width = positiveInteger(parameters[4]);
+    const height = positiveInteger(parameters[5]);
+    if (grid === null || row === null || column === null || width === null || height === null) {
+      return;
+    }
+    this.mutablePlacements.set(grid, {
+      kind: "window",
+      grid,
+      window: parameters[1],
+      row,
+      column,
+      width,
+      height,
+      hidden: false,
+      ...this.placementMetadata(grid),
+    });
+  }
+
+  private applyFloatPosition(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const anchor = parameters[2];
+    const anchorGrid = nonNegativeInteger(parameters[3]);
+    const anchorRow = finiteNumber(parameters[4]);
+    const anchorColumn = finiteNumber(parameters[5]);
+    const focusable = parameters[6];
+    const zIndex = nonNegativeInteger(parameters[7]);
+    if (
+      grid === null ||
+      (anchor !== "NW" && anchor !== "NE" && anchor !== "SW" && anchor !== "SE") ||
+      anchorGrid === null ||
+      anchorRow === null ||
+      anchorColumn === null ||
+      typeof focusable !== "boolean" ||
+      zIndex === null
+    ) {
+      return;
+    }
+    this.mutablePlacements.set(grid, {
+      kind: "float",
+      grid,
+      window: parameters[1],
+      anchor,
+      anchorGrid,
+      anchorRow,
+      anchorColumn,
+      focusable,
+      zIndex,
+      hidden: false,
+      ...this.placementMetadata(grid),
+    });
+  }
+
+  private applyExternalPosition(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    if (grid === null) {
+      return;
+    }
+    this.mutablePlacements.set(grid, {
+      kind: "external",
+      grid,
+      window: parameters[1],
+      hidden: false,
+      ...this.placementMetadata(grid),
+    });
+  }
+
+  private applyWindowHidden(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const placement = grid === null ? undefined : this.mutablePlacements.get(grid);
+    if (grid !== null && placement !== undefined) {
+      this.mutablePlacements.set(grid, { ...placement, hidden: true });
+    }
+  }
+
+  private applyWindowClose(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    if (grid !== null) {
+      this.mutablePlacements.delete(grid);
+    }
+  }
+
+  private applyMessagePosition(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const row = nonNegativeInteger(parameters[1]);
+    const scrolled = parameters[2];
+    const separatorCharacter = parameters[3];
+    if (
+      grid === null ||
+      row === null ||
+      typeof scrolled !== "boolean" ||
+      typeof separatorCharacter !== "string"
+    ) {
+      return;
+    }
+    this.mutablePlacements.set(grid, {
+      kind: "message",
+      grid,
+      window: null,
+      row,
+      scrolled,
+      separatorCharacter,
+      hidden: false,
+      ...this.placementMetadata(grid),
+    });
+  }
+
+  private applyViewport(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const topline = nonNegativeInteger(parameters[2]);
+    const bottomline = nonNegativeInteger(parameters[3]);
+    const cursorLine = nonNegativeInteger(parameters[4]);
+    const cursorColumn = nonNegativeInteger(parameters[5]);
+    const lineCount = nonNegativeInteger(parameters[6]);
+    const rawScrollDelta = parameters[7];
+    const scrollDelta = rawScrollDelta === undefined ? null : finiteNumber(rawScrollDelta);
+    if (
+      grid === null ||
+      topline === null ||
+      bottomline === null ||
+      cursorLine === null ||
+      cursorColumn === null ||
+      lineCount === null ||
+      (rawScrollDelta !== undefined && scrollDelta === null)
+    ) {
+      return;
+    }
+    const placement = this.mutablePlacements.get(grid);
+    if (placement === undefined) {
+      return;
+    }
+    this.mutablePlacements.set(grid, {
+      ...placement,
+      viewport: {
+        window: parameters[1],
+        topline,
+        bottomline,
+        cursorLine,
+        cursorColumn,
+        lineCount,
+        scrollDelta,
+      },
+    });
+  }
+
+  private applyViewportMargins(parameters: readonly unknown[]): void {
+    const grid = nonNegativeInteger(parameters[0]);
+    const top = nonNegativeInteger(parameters[2]);
+    const bottom = nonNegativeInteger(parameters[3]);
+    const left = nonNegativeInteger(parameters[4]);
+    const right = nonNegativeInteger(parameters[5]);
+    if (grid === null || top === null || bottom === null || left === null || right === null) {
+      return;
+    }
+    const placement = this.mutablePlacements.get(grid);
+    if (placement === undefined) {
+      return;
+    }
+    this.mutablePlacements.set(grid, { ...placement, margins: { top, bottom, left, right } });
   }
 
   private applyGridLine(parameters: readonly unknown[]): void {
@@ -690,6 +956,10 @@ function record(value: unknown): Record<string, unknown> | null {
 
 function integer(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function nonNegativeInteger(value: unknown): number | null {
