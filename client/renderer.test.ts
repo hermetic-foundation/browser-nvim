@@ -50,6 +50,7 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
     stroke(): void {},
   };
   const canvas = {
+    dataset: {},
     height: 0,
     width: 0,
     getContext: () => context,

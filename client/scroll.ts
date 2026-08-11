@@ -18,6 +18,7 @@ export interface GridScrollRegion {
   readonly right: number;
   readonly rowDelta: number;
   readonly stationaryRegions?: readonly GridDamageRegion[];
+  readonly cursorDecorationRegions?: readonly GridDamageRegion[];
 }
 
 export interface GridDamageRegion {
@@ -83,13 +84,15 @@ interface ViewportGeometry extends GridDamageRegion {
 interface PendingAnimation {
   readonly source: HTMLCanvasElement;
   readonly scroll: GridScrollRegion;
+  readonly maskRegions: readonly GridDamageRegion[];
   readonly target: number;
   readonly velocity: number;
+  position: number;
 }
 
 interface ActiveAnimation extends PendingAnimation {
   destination: HTMLCanvasElement;
-  position: number;
+  stationaryFill: HTMLCanvasElement;
   velocity: number;
   lastTimestamp: number;
   frameCount: number;
@@ -155,6 +158,58 @@ function mergedStationaryRegions(
   );
 }
 
+function normalizedStationaryRegions(
+  regions: readonly GridDamageRegion[],
+): readonly GridDamageRegion[] {
+  const spansByGridRow = new Map<string, { grid: number; row: number; spans: Array<{ left: number; right: number }> }>();
+  for (const region of regions) {
+    for (let row = region.top; row < region.bottom; row += 1) {
+      const key = `${String(region.grid)}:${String(row)}`;
+      const entry = spansByGridRow.get(key) ?? { grid: region.grid, row, spans: [] };
+      entry.spans.push({ left: region.left, right: region.right });
+      spansByGridRow.set(key, entry);
+    }
+  }
+
+  const rows: GridDamageRegion[] = [];
+  for (const entry of [...spansByGridRow.values()].sort(
+    (left, right) => left.grid - right.grid || left.row - right.row,
+  )) {
+    entry.spans.sort((left, right) => left.left - right.left || left.right - right.right);
+    let merged: { left: number; right: number } | null = null;
+    for (const span of entry.spans) {
+      if (merged === null) {
+        merged = { ...span };
+      } else if (span.left <= merged.right) {
+        merged.right = Math.max(merged.right, span.right);
+      } else {
+        rows.push({ grid: entry.grid, top: entry.row, bottom: entry.row + 1, ...merged });
+        merged = { ...span };
+      }
+    }
+    if (merged !== null) {
+      rows.push({ grid: entry.grid, top: entry.row, bottom: entry.row + 1, ...merged });
+    }
+  }
+
+  const normalized: GridDamageRegion[] = [];
+  for (const row of rows) {
+    const prior = normalized.at(-1);
+    if (
+      prior !== undefined &&
+      prior.grid === row.grid &&
+      prior.bottom === row.top &&
+      prior.left === row.left &&
+      prior.right === row.right
+    ) {
+      normalized[normalized.length - 1] = { ...prior, bottom: row.bottom };
+    } else {
+      normalized.push(row);
+    }
+  }
+  return normalized;
+}
+
 function withMergedStationaryRegions(
   scroll: GridScrollRegion,
   other: GridScrollRegion,
@@ -189,6 +244,32 @@ function cursorInScrollRegion(cursor: GridCursor | null, scroll: GridScrollRegio
         cursor.column < region.right,
     )
   );
+}
+
+function cursorDecorationDamageRegions(
+  damage: readonly GridDamageRegion[],
+  scroll: GridScrollRegion,
+  cursorRows: readonly (number | null)[],
+): readonly GridDamageRegion[] {
+  const minimumWidth = (scroll.right - scroll.left) * MIN_SEMANTIC_VIEWPORT_WIDTH_RATIO;
+  return [...new Set(cursorRows)]
+    .filter((row): row is number => row !== null && row >= scroll.top && row < scroll.bottom)
+    .filter((row) =>
+      damage.some(
+        (region) =>
+          region.grid === scroll.grid &&
+          region.top <= row &&
+          region.bottom > row &&
+          Math.min(scroll.right, region.right) - Math.max(scroll.left, region.left) >= minimumWidth,
+      ),
+    )
+    .map((row) => ({
+      grid: scroll.grid,
+      top: row,
+      bottom: row + 1,
+      left: scroll.left,
+      right: scroll.right,
+    }));
 }
 
 function exactScrollWithStationaryRegions(
@@ -545,6 +626,16 @@ export class RedrawScrollTracker {
           } else {
             committed.damage.push(...this.pending.damage);
           }
+          if (committed.scroll !== null) {
+            const cursorDecorationRegions = cursorDecorationDamageRegions(
+              this.pending.damage,
+              committed.scroll,
+              [this.primaryCursorRow, cursorRow],
+            );
+            if (cursorDecorationRegions.length > 0) {
+              committed.scroll = { ...committed.scroll, cursorDecorationRegions };
+            }
+          }
           this.primaryCursorRow = cursorRow;
           this.pending = emptyEffect();
           continue;
@@ -874,7 +965,11 @@ export class CanvasScrollAnimator {
   }
 
   /** Captures the current visual before the authoritative grid is mutated. */
-  public prepare(scroll: GridScrollRegion, metrics: RendererMetrics): boolean {
+  public prepare(
+    scroll: GridScrollRegion,
+    metrics: RendererMetrics,
+    sourceOverride?: HTMLCanvasElement,
+  ): boolean {
     this.metrics = metrics;
     if (this.reducedMotion || !this.hasRenderedFrame || !validForMetrics(scroll, metrics)) {
       this.cancel();
@@ -898,10 +993,11 @@ export class CanvasScrollAnimator {
       }
       this.pending = {
         ...this.pending,
-        scroll: {
-          ...withMergedStationaryRegions(scroll, this.pending.scroll),
-          rowDelta,
-        },
+        scroll: { ...scroll, rowDelta },
+        maskRegions: normalizedStationaryRegions([
+          ...this.pending.maskRegions,
+          ...(scroll.stationaryRegions ?? []),
+        ]),
         target,
       };
       this.overlayCanvas.dataset.scrollState = "pending";
@@ -912,24 +1008,29 @@ export class CanvasScrollAnimator {
     let source: HTMLCanvasElement;
     let target = -scroll.rowDelta;
     let velocity = 0;
-    let preparedScroll = scroll;
+    let position = 0;
+    let maskRegions = normalizedStationaryRegions(scroll.stationaryRegions ?? []);
     if (active !== null && sameRegion(active.scroll, scroll)) {
-      preparedScroll = withMergedStationaryRegions(scroll, active.scroll);
-      source = this.captureComposite(preparedScroll, metrics);
-      target += active.target - active.position;
+      maskRegions = active.maskRegions;
+      source = active.source;
+      target += active.target;
       velocity = active.velocity;
+      position = active.position;
       this.stopActive(false);
     } else {
       if (active !== null) {
         this.stopActive(true);
       }
-      source = this.captureComposite(scroll, metrics);
+      source =
+        sourceOverride === undefined
+          ? this.captureComposite(scroll, metrics)
+          : this.maskStationaryRegions(sourceOverride, scroll, metrics);
     }
     if (Math.abs(target) >= scroll.bottom - scroll.top) {
       this.cancel();
       return false;
     }
-    this.pending = { source, scroll: preparedScroll, target, velocity };
+    this.pending = { maskRegions, position, source, scroll, target, velocity };
     this.overlayCanvas.dataset.scrollState = "pending";
     return true;
   }
@@ -950,7 +1051,12 @@ export class CanvasScrollAnimator {
 
     if (pending === null) {
       if (this.active !== null && this.refreshDestinationOnCommit) {
-        this.active.destination = this.captureMaskedBase(this.active.scroll, metrics);
+        this.active.stationaryFill = this.captureBase();
+        this.active.destination = this.maskStationaryRegions(
+          this.copyCanvas(this.active.stationaryFill),
+          this.active.scroll,
+          metrics,
+        );
         this.refreshDestinationOnCommit = false;
         this.drawActive(metrics);
       }
@@ -963,15 +1069,21 @@ export class CanvasScrollAnimator {
 
     const animationCount = Number(this.overlayCanvas.dataset.scrollAnimationCount ?? "0") + 1;
     this.refreshDestinationOnCommit = false;
+    const stationaryFill = this.captureBase();
     this.active = {
       ...pending,
-      destination: this.captureMaskedBase(pending.scroll, metrics),
-      position: 0,
+      destination: this.maskStationaryRegions(
+        this.copyCanvas(stationaryFill),
+        pending.scroll,
+        metrics,
+      ),
+      stationaryFill,
+      position: pending.position,
       velocity: pending.velocity,
       lastTimestamp: this.driver.now(),
       frameCount: 0,
     };
-    this.viewportOffsetRows = -pending.target;
+    this.viewportOffsetRows = pending.position - pending.target;
     this.overlayCanvas.hidden = false;
     this.overlayCanvas.dataset.scrollAnimationCount = String(animationCount);
     this.overlayCanvas.dataset.scrollFrameCount = "0";
@@ -1000,7 +1112,11 @@ export class CanvasScrollAnimator {
     if (!this.overlayCanvas.hidden) {
       context.drawImage(this.overlayCanvas, 0, 0);
     }
-    return this.maskStationaryRegions(source, scroll, metrics);
+    return this.maskStationaryRegions(
+      source,
+      scroll,
+      metrics,
+    );
   }
 
   private captureBase(): HTMLCanvasElement {
@@ -1015,8 +1131,16 @@ export class CanvasScrollAnimator {
     return source;
   }
 
-  private captureMaskedBase(scroll: GridScrollRegion, metrics: RendererMetrics): HTMLCanvasElement {
-    return this.maskStationaryRegions(this.captureBase(), scroll, metrics);
+  private copyCanvas(canvas: HTMLCanvasElement): HTMLCanvasElement {
+    const copy = this.overlayCanvas.ownerDocument.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const context = copy.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D scroll capture is unavailable");
+    }
+    context.drawImage(canvas, 0, 0);
+    return copy;
   }
 
   /** Removes composited float pixels before a captured grid is translated. */
@@ -1116,7 +1240,7 @@ export class CanvasScrollAnimator {
       );
     }
     const stationaryShadows: ScrollStationaryShadowDrawGeometry[] = [];
-    for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
+    for (const stationaryRegion of active.maskRegions) {
       const shadow = scrollStationaryShadowDrawGeometry(
         active.scroll,
         stationaryRegion,
@@ -1127,7 +1251,7 @@ export class CanvasScrollAnimator {
       if (shadow !== null) {
         stationaryShadows.push(shadow);
         context.drawImage(
-          active.destination,
+          active.stationaryFill,
           shadow.sourceX,
           shadow.sourceY,
           shadow.width,

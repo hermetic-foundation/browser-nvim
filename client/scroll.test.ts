@@ -167,7 +167,15 @@ describe("redraw scroll tracking", () => {
       ]),
     ).toEqual({
       flushed: true,
-      scroll: { grid: 1, top: 1, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      scroll: {
+        grid: 1,
+        top: 1,
+        bottom: 5,
+        left: 0,
+        right: 10,
+        rowDelta: 1,
+        cursorDecorationRegions: [{ grid: 1, top: 3, bottom: 4, left: 0, right: 10 }],
+      },
       damage: [],
       cancelAnimation: false,
     });
@@ -233,7 +241,15 @@ describe("redraw scroll tracking", () => {
       ]),
     ).toEqual({
       flushed: true,
-      scroll: { grid: 1, top: 2, bottom: 23, left: 0, right: 80, rowDelta: 3 },
+      scroll: {
+        grid: 1,
+        top: 2,
+        bottom: 23,
+        left: 0,
+        right: 80,
+        rowDelta: 3,
+        cursorDecorationRegions: [{ grid: 1, top: 12, bottom: 13, left: 0, right: 80 }],
+      },
       damage: [],
       cancelAnimation: false,
     });
@@ -408,7 +424,14 @@ describe("redraw scroll tracking", () => {
       ]),
     ).toEqual({
       flushed: true,
-      scroll: { grid: 1, top: 1, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      scroll: {
+        grid: 1,
+        top: 1,
+        bottom: 5,
+        left: 0,
+        right: 10,
+        rowDelta: 1,
+      },
       damage: [],
       cancelAnimation: false,
     });
@@ -730,7 +753,7 @@ describe("canvas scroll animation", () => {
     ).toBe(false);
   });
 
-  it("animates the captured region, rebases interruptions, and settles on the final canvas", () => {
+  it("animates the captured region, retargets interruptions, and settles on the final canvas", () => {
     const base = new FakeCanvas();
     base.width = 150;
     base.height = 200;
@@ -800,7 +823,7 @@ describe("canvas scroll animation", () => {
     expect(incoming?.kind).toBe("draw");
     expect(
       Math.abs(
-        (outgoing?.kind === "draw" ? outgoing.destinationY - 40 : 0) - (-2 - firstOffset) * 40,
+        (outgoing?.kind === "draw" ? outgoing.destinationY - 40 : 0) - -2 * 40,
       ),
     ).toBeLessThan(1);
     expect(incoming?.kind === "draw" ? incoming.destinationY : 0).toBe(
@@ -883,9 +906,18 @@ describe("canvas scroll animation", () => {
     driver.runNext(116);
     expect(Number(overlay.dataset.scrollOffset)).toBeLessThan(0);
 
-    const rebasedSource = overlay.drawSources.at(-1) as unknown as FakeCanvas;
-    expect(rebasedSource.operations.filter((operation) => operation.kind === "clear")).toEqual([
+    const retainedSource = [...overlay.drawSources]
+      .reverse()
+      .find((source) =>
+        (source as unknown as FakeCanvas).operations.some(
+          (operation) => operation.kind === "clear" && operation.y === 40 && operation.height === 40,
+        ),
+      ) as unknown as FakeCanvas;
+    expect(retainedSource.operations.filter((operation) => operation.kind === "clear")).toEqual([
       { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
+    ]);
+    expect(overlay.operations.filter((operation) => operation.kind === "clear").slice(-2)).toEqual([
+      { kind: "clear", x: 0, y: 0, width: 150, height: 200 },
       { kind: "clear", x: 30, y: 80, width: 90, height: 40 },
     ]);
     expect(overlay.dataset.scrollState).toBe("animating");

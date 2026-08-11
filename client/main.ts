@@ -403,7 +403,12 @@ async function start(): Promise<void> {
           if (gridState.revision !== lastRenderedRevision && !scrollAnimator.hasPendingAnimation) {
             renderPendingState();
           }
-          scrollAnimator.prepare(scrollDecision.scroll, renderer.metrics);
+          const cursorDecorationRegions = scrollDecision.scroll.cursorDecorationRegions ?? [];
+          const scrollSource =
+            cursorDecorationRegions.length === 0
+              ? undefined
+              : renderer.captureScrollSource(gridState, cursorDecorationRegions);
+          scrollAnimator.prepare(scrollDecision.scroll, renderer.metrics, scrollSource);
         } else {
           if (scrollCanvas.dataset.scrollState !== "idle") {
             cursorDecorationAnimator.cancel();

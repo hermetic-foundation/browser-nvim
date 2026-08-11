@@ -241,6 +241,43 @@ export class CanvasGridRenderer {
     };
   }
 
+  /** Captures the displayed grid while removing cursor-linked row backgrounds from the moving source. */
+  public captureScrollSource(
+    state: NvimGridState,
+    cursorDecorationRegions: readonly GridRenderRegion[],
+  ): HTMLCanvasElement {
+    const source = this.canvas.ownerDocument.createElement("canvas");
+    source.width = this.canvas.width;
+    source.height = this.canvas.height;
+    const context = source.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D scroll-source rendering is unavailable");
+    }
+    context.drawImage(this.canvas, 0, 0);
+
+    const snapshot = state.snapshot();
+    const grid = snapshot.primaryGrid;
+    if (grid === null || cursorDecorationRegions.length === 0) {
+      return source;
+    }
+    const defaultForeground = snapshot.defaultColors?.foreground ?? FALLBACK_FOREGROUND;
+    const defaultBackground = snapshot.defaultColors?.background ?? FALLBACK_BACKGROUND;
+    context.save();
+    context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
+    context.fillStyle = colorToCss(defaultBackground, FALLBACK_BACKGROUND);
+    for (const region of cursorDecorationRegions) {
+      context.fillRect(
+        region.left * this.cellWidth,
+        region.top * LINE_HEIGHT,
+        (region.right - region.left) * this.cellWidth,
+        (region.bottom - region.top) * LINE_HEIGHT,
+      );
+      this.drawGridRegionContents(context, state, grid.rows, region, defaultForeground);
+    }
+    context.restore();
+    return source;
+  }
+
   public updateViewport(width: number, height: number, pixelRatio = window.devicePixelRatio || 1): GridDimensions {
     const viewportWidth = Math.max(1, width);
     const viewportHeight = Math.max(1, height);
@@ -351,6 +388,10 @@ export class CanvasGridRenderer {
     this.renderedGridHeight = grid?.height ?? null;
     this.renderedDefaultForeground = defaultForeground;
     this.renderedDefaultBackground = defaultBackground;
+    this.canvas.dataset.cursorRow = String(
+      snapshot.cursor?.grid === PRIMARY_GRID_ID ? snapshot.cursor.row : -1,
+    );
+    this.canvas.dataset.physicalLineHeight = String(LINE_HEIGHT * this.pixelRatio);
     this.renderCursorLayer(state, snapshot, defaultForeground, defaultBackground);
     return snapshot;
   }

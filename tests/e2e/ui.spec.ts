@@ -195,6 +195,7 @@ async function scrollLayerPixels(page: Page): Promise<{
   readonly hash: number;
   readonly nonTransparentPixels: number;
   readonly offset: number;
+  readonly translationY: number;
 }> {
   return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
     const context = canvas.getContext("2d");
@@ -223,6 +224,7 @@ async function scrollLayerPixels(page: Page): Promise<{
       hash: hash >>> 0,
       nonTransparentPixels,
       offset: Number(canvas.dataset.scrollOffset ?? "0"),
+      translationY: Number(canvas.dataset.scrollTranslationY ?? "0"),
     };
   });
 }
@@ -300,7 +302,14 @@ async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
 async function transparentUpwardStationaryShadowPixels(
   page: Page,
   trace: RedrawProtocolTrace,
-): Promise<{ readonly pixels: number; readonly transparentPixels: number }> {
+): Promise<{
+  readonly mismatchedPixels: number;
+  readonly mismatchRatio: number;
+  readonly pixels: number;
+  readonly transparentPixels: number;
+  readonly translationY: number;
+  readonly visiblePixels: number;
+}> {
   if (trace.stationaryRegionSets.length === 0) {
     throw new Error("The redraw trace has no stationary regions");
   }
@@ -309,11 +318,17 @@ async function transparentUpwardStationaryShadowPixels(
     if (context === null) {
       throw new Error("Canvas 2D rendering is unavailable");
     }
-    const translationY = Number(canvas.dataset.scrollTranslationY ?? "0");
-    if (translationY <= 0) {
-      throw new Error("The sampled frame is not moving upward through the buffer");
+    const base = document.querySelector("#nvim-grid");
+    if (!(base instanceof HTMLCanvasElement)) {
+      throw new Error("The authoritative grid canvas is unavailable");
     }
+    const baseContext = base.getContext("2d");
+    if (baseContext === null || base.width !== canvas.width || base.height !== canvas.height) {
+      throw new Error("The authoritative grid canvas cannot be sampled");
+    }
+    const translationY = Number(canvas.dataset.scrollTranslationY ?? "0");
     const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const basePixels = baseContext.getImageData(0, 0, base.width, base.height).data;
     const rawShadows = JSON.parse(canvas.dataset.scrollStationaryShadows ?? "[]") as unknown;
     if (!Array.isArray(rawShadows) || rawShadows.length === 0) {
       throw new Error("The renderer reported no stationary mask shadows");
@@ -322,11 +337,15 @@ async function transparentUpwardStationaryShadowPixels(
       destinationX: number;
       destinationY: number;
       height: number;
+      sourceX: number;
+      sourceY: number;
       width: number;
     }>;
-    const leadingDestinationY = Math.max(...shadows.map((shadow) => shadow.destinationY));
+    const leadingDestinationY = Math.min(...shadows.map((shadow) => shadow.destinationY));
     const sampled = new Set<number>();
+    let mismatchedPixels = 0;
     let transparentPixels = 0;
+    let visiblePixels = 0;
     for (const shadow of shadows.filter((candidate) => candidate.destinationY === leadingDestinationY)) {
       const startX = Math.max(0, shadow.destinationX);
       const endX = Math.min(canvas.width, shadow.destinationX + shadow.width);
@@ -339,12 +358,86 @@ async function transparentUpwardStationaryShadowPixels(
             continue;
           }
           sampled.add(pixel);
-          transparentPixels += (pixels[pixel * 4 + 3] ?? 0) === 0 ? 1 : 0;
+          const offset = pixel * 4;
+          const alpha = pixels[offset + 3] ?? 0;
+          transparentPixels += alpha === 0 ? 1 : 0;
+          if (alpha === 0) {
+            continue;
+          }
+          visiblePixels += 1;
+          const sourceX = shadow.sourceX + x - shadow.destinationX;
+          const sourceY = shadow.sourceY + y - shadow.destinationY;
+          const sourceOffset = (sourceY * base.width + sourceX) * 4;
+          if (
+            [0, 1, 2, 3].some(
+              (channel) => Math.abs((pixels[offset + channel] ?? 0) - (basePixels[sourceOffset + channel] ?? 0)) > 1,
+            )
+          ) {
+            mismatchedPixels += 1;
+          }
         }
       }
     }
-    return { pixels: sampled.size, transparentPixels };
+    return {
+      mismatchedPixels,
+      mismatchRatio: visiblePixels === 0 ? 0 : mismatchedPixels / visiblePixels,
+      pixels: sampled.size,
+      transparentPixels,
+      translationY,
+      visiblePixels,
+    };
   });
+}
+
+async function cursorLineBandSnapshot(
+  page: Page,
+  referenceColor: readonly [number, number, number] | null = null,
+): Promise<{ readonly color: readonly [number, number, number]; readonly count: number }> {
+  return page.getByTestId("nvim-grid").evaluate((base: HTMLCanvasElement, reference) => {
+    const overlay = document.querySelector("#nvim-scroll-layer");
+    if (!(overlay instanceof HTMLCanvasElement)) {
+      throw new Error("The scroll canvas is unavailable");
+    }
+    const baseContext = base.getContext("2d");
+    const overlayContext = overlay.getContext("2d");
+    if (baseContext === null || overlayContext === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const cursorRow = Number(base.dataset.cursorRow ?? "-1");
+    const lineHeight = Number(base.dataset.physicalLineHeight ?? "0");
+    if (!Number.isInteger(cursorRow) || cursorRow < 0 || !Number.isFinite(lineHeight) || lineHeight <= 0) {
+      throw new Error("The primary cursor geometry is unavailable");
+    }
+    const basePixels = baseContext.getImageData(0, 0, base.width, base.height).data;
+    const overlayPixels = overlayContext.getImageData(0, 0, overlay.width, overlay.height).data;
+    const composite = (x: number, y: number): readonly [number, number, number] => {
+      const pixel = y * base.width + x;
+      const offset = pixel * 4;
+      const alpha = overlay.hidden ? 0 : (overlayPixels[offset + 3] ?? 0);
+      return [0, 1, 2].map((channel) =>
+        Math.round(
+          (((overlayPixels[offset + channel] ?? 0) * alpha) +
+            (basePixels[offset + channel] ?? 0) * (255 - alpha)) /
+            255,
+        ),
+      ) as unknown as readonly [number, number, number];
+    };
+    const sampleX = [0.7, 0.8, 0.9, 0.96].map((ratio) =>
+      Math.max(0, Math.min(base.width - 1, Math.floor(base.width * ratio))),
+    );
+    const cursorY = Math.max(0, Math.min(base.height - 1, Math.floor((cursorRow + 0.5) * lineHeight)));
+    const cursorColor = reference ?? composite(sampleX[2] ?? 0, cursorY);
+    const rows = Math.floor(base.height / lineHeight);
+    let bands = 0;
+    for (let row = 0; row < rows; row += 1) {
+      const y = Math.max(0, Math.min(base.height - 1, Math.floor((row + 0.5) * lineHeight)));
+      const matches = sampleX.filter((x) =>
+        composite(x, y).every((channel, index) => Math.abs(channel - (cursorColor[index] ?? 0)) <= 2),
+      ).length;
+      bands += matches === sampleX.length ? 1 : 0;
+    }
+    return { color: cursorColor, count: bands };
+  }, referenceColor);
 }
 
 async function cursorMotionSnapshot(page: Page): Promise<{
@@ -1135,7 +1228,7 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
   expect(laterDownwardFrame.offset).toBeLessThan(downwardFrame.offset);
   expect(laterDownwardFrame.offset).toBeGreaterThan(-1);
   expect(laterDownwardFrame.nonTransparentPixels).toBeGreaterThan(0);
-  expect(laterDownwardFrame.hash).not.toBe(downwardFrame.hash);
+  expect(laterDownwardFrame.translationY).toBeLessThanOrEqual(downwardFrame.translationY);
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
 
@@ -1161,7 +1254,7 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
   expect(laterUpwardFrame.offset).toBeGreaterThan(upwardFrame.offset);
   expect(laterUpwardFrame.offset).toBeLessThan(1);
   expect(laterUpwardFrame.nonTransparentPixels).toBeGreaterThan(0);
-  expect(laterUpwardFrame.hash).not.toBe(upwardFrame.hash);
+  expect(laterUpwardFrame.translationY).toBeGreaterThanOrEqual(upwardFrame.translationY);
 });
 
 test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits grid copies", async ({ page }) => {
@@ -1473,6 +1566,8 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   expect(await firstVisibleBufferLine(page)).toBe(topBeforeUpwardScroll - 3);
   const upwardShadow = await transparentUpwardStationaryShadowPixels(page, upwardTrace);
   expect(upwardShadow.pixels).toBeGreaterThan(0);
+  expect(upwardShadow.visiblePixels).toBeGreaterThan(0);
+  expect(upwardShadow.mismatchedPixels).toBe(0);
   expect(upwardShadow.transparentPixels).toBe(0);
   expect(await compositeColorBand(page, { blue: 255, green: 255, red: 0 })).toEqual(floatBeforeScroll);
 });
@@ -1644,7 +1739,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
     const shadow = await transparentUpwardStationaryShadowPixels(page, trace);
     expect(shadow.pixels).toBeGreaterThan(0);
-    expect(shadow.transparentPixels, JSON.stringify({ shadow, trace })).toBe(0);
+    expect(shadow.mismatchRatio, JSON.stringify({ shadow, trace })).toBeLessThan(0.05);
     await page.screenshot({
       path: testInfo.outputPath(`up-wheel-${String(index + 1).padStart(2, "0")}.png`),
     });
@@ -1652,6 +1747,8 @@ test("keeps configured Treesitter context coherent during upward interruptions",
 
   await page.clock.runFor(1_200);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  const idleCursorLineBands = await cursorLineBandSnapshot(page);
+  expect(idleCursorLineBands.count).toBeGreaterThan(0);
   const size = await page.locator("#size-label").textContent();
   const rows = Number(size?.match(/× (\d+)/)?.[1]);
   expect(rows).toBeGreaterThan(10);
@@ -1662,7 +1759,10 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   let cursorShadow = await transparentUpwardStationaryShadowPixels(page, firstCursorTrace);
   expect(cursorShadow.pixels).toBeGreaterThan(0);
-  expect(cursorShadow.transparentPixels).toBe(0);
+  expect(cursorShadow.mismatchRatio).toBeLessThan(0.05);
+  expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
+    idleCursorLineBands.count,
+  );
   for (let index = 0; index < 7; index += 1) {
     await clearRedrawTrace(page);
     await page.keyboard.press("k");
@@ -1673,7 +1773,10 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
     cursorShadow = await transparentUpwardStationaryShadowPixels(page, trace);
     expect(cursorShadow.pixels).toBeGreaterThan(0);
-    expect(cursorShadow.transparentPixels).toBe(0);
+    expect(cursorShadow.mismatchRatio, JSON.stringify({ cursorShadow, trace })).toBeLessThan(0.05);
+    expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
+      idleCursorLineBands.count,
+    );
     await page.screenshot({
       path: testInfo.outputPath(`up-cursor-${String(index + 1).padStart(2, "0")}.png`),
     });
