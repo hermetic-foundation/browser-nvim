@@ -1,7 +1,9 @@
 import type { NvimUiSnapshot } from "./grid";
 import type { ResolvedGridLayout } from "./layout";
 import { RenderedLineRing, type AnimatedLineView } from "./line_history";
-import { advanceCriticalSpring, DEFAULT_SCROLL_ANIMATION_DURATION_MS } from "./scroll";
+import { advanceCriticalSpring } from "./animation";
+
+export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
 
 const SETTLE_POSITION_EPSILON = 0.01;
 const SETTLE_VELOCITY_EPSILON = 0.1;

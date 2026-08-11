@@ -398,13 +398,8 @@ async function cursorLineBandSnapshot(
   referenceColor: readonly [number, number, number] | null = null,
 ): Promise<{ readonly color: readonly [number, number, number]; readonly count: number }> {
   return page.getByTestId("nvim-grid").evaluate((base: HTMLCanvasElement, reference) => {
-    const overlay = document.querySelector("#nvim-scroll-layer");
-    if (!(overlay instanceof HTMLCanvasElement)) {
-      throw new Error("The scroll canvas is unavailable");
-    }
     const baseContext = base.getContext("2d");
-    const overlayContext = overlay.getContext("2d");
-    if (baseContext === null || overlayContext === null) {
+    if (baseContext === null) {
       throw new Error("Canvas 2D rendering is unavailable");
     }
     const cursorRow = Number(base.dataset.cursorRow ?? "-1");
@@ -413,30 +408,22 @@ async function cursorLineBandSnapshot(
       throw new Error("The primary cursor geometry is unavailable");
     }
     const basePixels = baseContext.getImageData(0, 0, base.width, base.height).data;
-    const overlayPixels = overlayContext.getImageData(0, 0, overlay.width, overlay.height).data;
-    const composite = (x: number, y: number): readonly [number, number, number] => {
+    const pixelColor = (x: number, y: number): readonly [number, number, number] => {
       const pixel = y * base.width + x;
       const offset = pixel * 4;
-      const alpha = overlay.hidden ? 0 : (overlayPixels[offset + 3] ?? 0);
-      return [0, 1, 2].map((channel) =>
-        Math.round(
-          (((overlayPixels[offset + channel] ?? 0) * alpha) +
-            (basePixels[offset + channel] ?? 0) * (255 - alpha)) /
-            255,
-        ),
-      ) as unknown as readonly [number, number, number];
+      return [basePixels[offset] ?? 0, basePixels[offset + 1] ?? 0, basePixels[offset + 2] ?? 0];
     };
     const sampleX = [0.7, 0.8, 0.9, 0.96].map((ratio) =>
       Math.max(0, Math.min(base.width - 1, Math.floor(base.width * ratio))),
     );
     const cursorY = Math.max(0, Math.min(base.height - 1, Math.floor((cursorRow + 0.5) * lineHeight)));
-    const cursorColor = reference ?? composite(sampleX[2] ?? 0, cursorY);
+    const cursorColor = reference ?? pixelColor(sampleX[2] ?? 0, cursorY);
     const rows = Math.floor(base.height / lineHeight);
     let bands = 0;
     for (let row = 0; row < rows; row += 1) {
       const y = Math.max(0, Math.min(base.height - 1, Math.floor((row + 0.5) * lineHeight)));
       const matches = sampleX.filter((x) =>
-        composite(x, y).every((channel, index) => Math.abs(channel - (cursorColor[index] ?? 0)) <= 2),
+        pixelColor(x, y).every((channel, index) => Math.abs(channel - (cursorColor[index] ?? 0)) <= 2),
       ).length;
       bands += matches === sampleX.length ? 1 : 0;
     }
@@ -473,12 +460,11 @@ interface ProbeColor {
 
 async function colorBand(
   page: Page,
-  testId: "nvim-cursor-decoration-layer" | "nvim-grid" | "nvim-scroll-layer",
+  testId: "nvim-grid",
   color: ProbeColor,
   rows?: { readonly maxY: number; readonly minY: number },
 ): Promise<ColorBand> {
-  const resolvedTestId = testId === "nvim-scroll-layer" ? "nvim-grid" : testId;
-  return page.getByTestId(resolvedTestId).evaluate((canvas: HTMLCanvasElement, probe) => {
+  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement, probe) => {
     const { expected, rows: rowRange } = probe;
     const context = canvas.getContext("2d");
     if (context === null) {
@@ -523,7 +509,7 @@ async function renderedCursorRows(page: Page): Promise<{ readonly maxY: number; 
   });
 }
 
-async function magentaBand(page: Page, testId: "nvim-grid" | "nvim-scroll-layer"): Promise<ColorBand> {
+async function magentaBand(page: Page, testId: "nvim-grid"): Promise<ColorBand> {
   return colorBand(page, testId, { blue: 255, green: 0, red: 255 });
 }
 
@@ -1422,7 +1408,7 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   expect(await firstVisibleBufferLine(page)).toBe(topBeforeScroll + 3);
 
   const firstFrame = await scrollLayerPixels(page);
-  const firstMovingContent = await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 255, red: 255 });
+  const firstMovingContent = await colorBand(page, "nvim-grid", { blue: 0, green: 255, red: 255 });
   const firstStationaryFloat = await compositeColorBand(page, { blue: 255, green: 255, red: 0 });
   expect(firstFrame.offset).toBeLessThan(0);
   expect(firstFrame.offset).toBeGreaterThan(-3);
@@ -1433,7 +1419,7 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
 
   await page.clock.runFor(80);
   const laterFrame = await scrollLayerPixels(page);
-  const laterMovingContent = await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 255, red: 255 });
+  const laterMovingContent = await colorBand(page, "nvim-grid", { blue: 0, green: 255, red: 255 });
   const laterStationaryFloat = await compositeColorBand(page, { blue: 255, green: 255, red: 0 });
   expect(laterFrame.frameCount).toBeGreaterThan(firstFrame.frameCount);
   expect(laterFrame.offset).toBeGreaterThan(firstFrame.offset);
@@ -1645,7 +1631,6 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);
-    expect((await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 0, red: 255 })).count).toBe(0);
     await page.clock.runFor(20);
     await page.screenshot({
       path: testInfo.outputPath(`up-wheel-${String(index + 1).padStart(2, "0")}.png`),
@@ -1690,7 +1675,6 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
       idleCursorLineBands.count,
     );
-    expect((await colorBand(page, "nvim-scroll-layer", { blue: 0, green: 0, red: 255 })).count).toBe(0);
     await page.screenshot({
       path: testInfo.outputPath(`up-cursor-${String(index + 1).padStart(2, "0")}.png`),
     });

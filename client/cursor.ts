@@ -1,6 +1,6 @@
 import { PRIMARY_GRID_ID, type GridCursor } from "./grid";
 import type { RendererMetrics } from "./renderer";
-import { advanceCriticalSpring, type GridScrollRegion } from "./scroll";
+import { advanceCriticalSpring } from "./animation";
 
 export const DEFAULT_CURSOR_ANIMATION_DURATION_MS = 150;
 
@@ -31,25 +31,6 @@ function primaryPoint(cursor: GridCursor | null): CursorPoint | null {
 
 function samePoint(left: CursorPoint, right: CursorPoint): boolean {
   return left.column === right.column && left.row === right.row;
-}
-
-function pointInScrollRegion(point: CursorPoint, scroll: GridScrollRegion): boolean {
-  const insideViewport =
-    scroll.grid === PRIMARY_GRID_ID &&
-    point.row >= scroll.top &&
-    point.row < scroll.bottom &&
-    point.column >= scroll.left &&
-    point.column < scroll.right;
-  return (
-    insideViewport &&
-    !(scroll.stationaryRegions ?? []).some(
-      (region) =>
-        point.row >= region.top &&
-        point.row < region.bottom &&
-        point.column >= region.left &&
-        point.column < region.right,
-    )
-  );
 }
 
 /** Smooths the cursor independently while composing with the viewport's moving coordinate frame. */
@@ -135,23 +116,18 @@ export class CanvasCursorAnimator {
   public shiftViewport(
     viewportOffsetRows: number,
     metrics: RendererMetrics,
-    scroll?: GridScrollRegion | null,
   ): void {
-    const appliedOffsetRows =
-      scroll === undefined || (scroll !== null && this.base !== null && pointInScrollRegion(this.base, scroll))
-        ? viewportOffsetRows
-        : 0;
     if (
       this.base === null ||
       this.target === null ||
-      !Number.isFinite(appliedOffsetRows) ||
-      appliedOffsetRows === this.viewportOffsetRows
+      !Number.isFinite(viewportOffsetRows) ||
+      viewportOffsetRows === this.viewportOffsetRows
     ) {
       return;
     }
-    const delta = appliedOffsetRows - this.viewportOffsetRows;
+    const delta = viewportOffsetRows - this.viewportOffsetRows;
     this.metrics = metrics;
-    this.viewportOffsetRows = appliedOffsetRows;
+    this.viewportOffsetRows = viewportOffsetRows;
     this.positionRow += delta;
     this.target = { ...this.target, row: this.target.row + delta };
     this.drawOffset();
