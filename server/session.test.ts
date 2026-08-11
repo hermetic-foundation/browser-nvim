@@ -119,6 +119,69 @@ describe("Neovim session internals", () => {
     ]);
   });
 
+  it("enriches an inactive wheel-target repaint from measured viewport movement", () => {
+    const before = sessionInternals.parseWheelViewport([
+      "ok",
+      1004,
+      486,
+      1,
+      30,
+      79,
+      158,
+      [[2, 5, 106, 158]],
+    ]);
+    const after = sessionInternals.parseWheelViewport([
+      "ok",
+      1004,
+      489,
+      1,
+      30,
+      79,
+      158,
+      [[3, 6, 106, 158]],
+    ]);
+    expect(before).not.toBeNull();
+    expect(after).not.toBeNull();
+    const scroll = sessionInternals.wheelViewportScroll(before, after);
+    expect(scroll).not.toBeNull();
+
+    const repaint = [["grid_line", [1, 2, 79, [["line", 0, 79]], false]], ["flush", []]];
+    expect(sessionInternals.hasViewportDamage(repaint, after as NonNullable<typeof after>)).toBe(true);
+    expect(sessionInternals.enrichWheelViewportScroll(repaint, scroll as NonNullable<typeof scroll>)).toEqual([
+      ["grid_line", [1, 2, 79, [["line", 0, 79]], false]],
+      [
+        "win_viewport",
+        [
+          1,
+          1004,
+          488,
+          517,
+          0,
+          0,
+          0,
+          3,
+          "browser.nvim.wheel-viewport-geometry",
+          1,
+          30,
+          79,
+          158,
+          [
+            [2, 5, 106, 158],
+            [3, 6, 106, 158],
+          ],
+        ],
+      ],
+      ["flush", []],
+    ]);
+
+    expect(
+      sessionInternals.enrichWheelViewportScroll(
+        [["grid_scroll", [1, 1, 30, 79, 158, 3, 0]], ["flush", []]],
+        scroll as NonNullable<typeof scroll>,
+      ),
+    ).toEqual([["grid_scroll", [1, 1, 30, 79, 158, 3, 0]], ["flush", []]]);
+  });
+
   it("normalizes stationary float rectangles and carries them in viewport enrichment", () => {
     const target = { grid: 2, window: 1000 };
     const geometry = sessionInternals.parseViewportGeometry(

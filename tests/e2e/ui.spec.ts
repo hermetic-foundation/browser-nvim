@@ -9,6 +9,12 @@ interface UiDiagnostics {
 interface RedrawProtocolTrace {
   readonly messageCount: number;
   readonly semanticDeltas: readonly number[];
+  readonly semanticRegions: readonly {
+    readonly bottom: number;
+    readonly left: number;
+    readonly right: number;
+    readonly top: number;
+  }[];
   readonly gridScrollObserved: boolean;
   readonly semanticGeometryBlocked: boolean;
   readonly semanticGeometryObserved: boolean;
@@ -87,6 +93,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
   return page.evaluate(() => {
     const messages = (window as RedrawTraceWindow).browserNvimRedrawTrace ?? [];
     const semanticDeltas: number[] = [];
+    const semanticRegions: Array<{ bottom: number; left: number; right: number; top: number }> = [];
     let gridScrollObserved = false;
     let semanticGeometryBlocked = false;
     let semanticGeometryObserved = false;
@@ -103,10 +110,22 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
           const parameters = event[index];
           const delta = Array.isArray(parameters) ? parameters[7] : undefined;
           if (typeof delta === "number" && Number.isInteger(delta) && delta !== 0) {
+            const geometryMarker =
+              parameters?.[8] === "browser.nvim.viewport-geometry" ||
+              parameters?.[8] === "browser.nvim.wheel-viewport-geometry";
             semanticDeltas.push(delta);
             semanticGeometryBlocked ||= parameters?.[8] === "browser.nvim.viewport-geometry-blocked";
             semanticGeometryObserved ||= parameters?.[8] === "browser.nvim.viewport-geometry";
-            if (parameters?.[8] === "browser.nvim.viewport-geometry" && Array.isArray(parameters[13])) {
+            if (geometryMarker && Array.isArray(parameters[13])) {
+              const [top, bottom, left, right] = parameters.slice(9, 13);
+              if ([top, bottom, left, right].every((value) => typeof value === "number" && Number.isInteger(value))) {
+                semanticRegions.push({
+                  bottom: bottom as number,
+                  left: left as number,
+                  right: right as number,
+                  top: top as number,
+                });
+              }
               stationaryRegionSets.push(JSON.stringify(parameters[13]));
             }
           }
@@ -117,6 +136,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
     return {
       messageCount: messages.length,
       semanticDeltas,
+      semanticRegions,
       gridScrollObserved,
       semanticGeometryBlocked,
       semanticGeometryObserved,
@@ -264,13 +284,17 @@ interface TiledScrollFrame {
   readonly targetTranslationY: number;
 }
 
-async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
-  return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
+async function tiledScrollFrame(page: Page, ignoredGridRows: readonly number[] = []): Promise<TiledScrollFrame> {
+  return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement, ignoredRows) => {
     const context = canvas.getContext("2d");
     if (context === null) {
       throw new Error("Canvas 2D rendering is unavailable");
     }
     const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const base = document.querySelector("#nvim-grid");
+    const physicalLineHeight =
+      base instanceof HTMLCanvasElement ? Number(base.dataset.physicalLineHeight ?? "0") : 0;
+    const ignored = new Set(ignoredRows);
     const occupiedRows: boolean[] = [];
     let nonTransparentPixels = 0;
     for (let y = 0; y < canvas.height; y += 1) {
@@ -288,7 +312,15 @@ async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
     const internalTransparentRows =
       first < 0 || last < first
         ? 0
-        : occupiedRows.slice(first, last + 1).filter((occupied) => !occupied).length;
+        : occupiedRows
+            .slice(first, last + 1)
+            .filter(
+              (occupied, offset) =>
+                !occupied &&
+                (!Number.isFinite(physicalLineHeight) ||
+                  physicalLineHeight <= 0 ||
+                  !ignored.has(Math.floor((first + offset) / physicalLineHeight))),
+            ).length;
     return {
       frameCount: Number(canvas.dataset.scrollFrameCount ?? "0"),
       internalTransparentRows,
@@ -296,7 +328,44 @@ async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
       offset: Number(canvas.dataset.scrollOffset ?? "0"),
       targetTranslationY: Number(canvas.dataset.scrollTargetTranslationY ?? "0"),
     };
-  });
+  }, ignoredGridRows);
+}
+
+function fullyStationaryRows(trace: RedrawProtocolTrace): readonly number[] {
+  const rawRegions = trace.stationaryRegionSets.at(-1);
+  const viewport = trace.semanticRegions.at(-1);
+  if (rawRegions === undefined || viewport === undefined) {
+    return [];
+  }
+  const parsed = JSON.parse(rawRegions) as unknown;
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  const spans = new Map<number, Array<{ left: number; right: number }>>();
+  for (const rawRegion of parsed) {
+    if (!Array.isArray(rawRegion) || rawRegion.length !== 4 || !rawRegion.every(Number.isInteger)) {
+      continue;
+    }
+    const [top, bottom, left, right] = rawRegion as [number, number, number, number];
+    for (let row = top; row < bottom; row += 1) {
+      const rowSpans = spans.get(row) ?? [];
+      rowSpans.push({ left, right });
+      spans.set(row, rowSpans);
+    }
+  }
+  return [...spans]
+    .filter(([, rowSpans]) => {
+      const ordered = [...rowSpans].sort((left, right) => left.left - right.left);
+      let coveredRight = viewport.left;
+      for (const span of ordered) {
+        if (span.left > coveredRight) {
+          return false;
+        }
+        coveredRight = Math.max(coveredRight, span.right);
+      }
+      return coveredRight >= viewport.right;
+    })
+    .map(([row]) => row);
 }
 
 async function advanceUntilScrollAnimating(page: Page): Promise<void> {
@@ -392,8 +461,10 @@ async function colorBand(
   page: Page,
   testId: "nvim-cursor-decoration-layer" | "nvim-grid" | "nvim-scroll-layer",
   color: ProbeColor,
+  rows?: { readonly maxY: number; readonly minY: number },
 ): Promise<ColorBand> {
-  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement, expected) => {
+  return page.getByTestId(testId).evaluate((canvas: HTMLCanvasElement, probe) => {
+    const { expected, rows: rowRange } = probe;
     const context = canvas.getContext("2d");
     if (context === null) {
       throw new Error("Canvas 2D rendering is unavailable");
@@ -407,7 +478,9 @@ async function colorBand(
     let maxX: number | null = null;
     let minY: number | null = null;
     let maxY: number | null = null;
-    for (let y = 0; y < canvas.height; y += 1) {
+    const firstRow = Math.max(0, Math.floor(rowRange?.minY ?? 0));
+    const lastRow = Math.min(canvas.height, Math.ceil(rowRange?.maxY ?? canvas.height));
+    for (let y = firstRow; y < lastRow; y += 1) {
       for (let x = 0; x < scanWidth; x += 1) {
         const index = (y * scanWidth + x) * 4;
         if (
@@ -424,7 +497,15 @@ async function colorBand(
       }
     }
     return { count, maxX, maxY, minX, minY, pixelRatio };
-  }, color);
+  }, { expected: color, rows });
+}
+
+async function renderedCursorRows(page: Page): Promise<{ readonly maxY: number; readonly minY: number }> {
+  return page.getByTestId("nvim-grid").evaluate((canvas: HTMLCanvasElement) => {
+    const row = Number(canvas.dataset.cursorRow ?? "-1");
+    const lineHeight = Number(canvas.dataset.physicalLineHeight ?? "0");
+    return { minY: row * lineHeight, maxY: (row + 1) * lineHeight };
+  });
 }
 
 async function magentaBand(page: Page, testId: "nvim-grid" | "nvim-scroll-layer"): Promise<ColorBand> {
@@ -935,8 +1016,19 @@ test("animates ordinary cursor movement in the synthetic full-repaint fixture", 
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
   await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
   await expect(cursorDecorationLayer).toHaveAttribute("data-cursor-decoration-state", "idle");
-  const initialCursorLine = await colorBand(page, "nvim-grid", { blue: 0, green: 0, red: 255 });
-  const initialCursorLineNumber = await colorBand(page, "nvim-grid", { blue: 255, green: 255, red: 0 });
+  const initialCursorRows = await renderedCursorRows(page);
+  const initialCursorLine = await colorBand(
+    page,
+    "nvim-grid",
+    { blue: 0, green: 0, red: 255 },
+    initialCursorRows,
+  );
+  const initialCursorLineNumber = await colorBand(
+    page,
+    "nvim-grid",
+    { blue: 255, green: 255, red: 0 },
+    initialCursorRows,
+  );
   expect(initialCursorLine.count).toBeGreaterThan(100);
   expect(initialCursorLine.minY).not.toBeNull();
   expect(initialCursorLine.maxY).not.toBeNull();
@@ -982,18 +1074,30 @@ test("animates ordinary cursor movement in the synthetic full-repaint fixture", 
   expect(initialDecorationOpacity).toBeGreaterThan(0);
   expect(initialDecorationOpacity).toBeLessThan(1);
 
-  const departingCursorLine = await colorBand(page, "nvim-cursor-decoration-layer", {
-    blue: 0,
-    green: 0,
-    red: 255,
-  });
+  const departingCursorLine = await colorBand(
+    page,
+    "nvim-cursor-decoration-layer",
+    { blue: 0, green: 0, red: 255 },
+    initialCursorRows,
+  );
   const departingCursorLineNumber = await colorBand(page, "nvim-cursor-decoration-layer", {
     blue: 255,
     green: 255,
     red: 0,
   });
-  const destinationCursorLine = await colorBand(page, "nvim-grid", { blue: 0, green: 0, red: 255 });
-  const destinationCursorLineNumber = await colorBand(page, "nvim-grid", { blue: 255, green: 255, red: 0 });
+  const destinationCursorRows = await renderedCursorRows(page);
+  const destinationCursorLine = await colorBand(
+    page,
+    "nvim-grid",
+    { blue: 0, green: 0, red: 255 },
+    destinationCursorRows,
+  );
+  const destinationCursorLineNumber = await colorBand(
+    page,
+    "nvim-grid",
+    { blue: 255, green: 255, red: 0 },
+    destinationCursorRows,
+  );
   expect(departingCursorLine.count).toBeGreaterThan(100);
   expect(departingCursorLine.minY).toBe(initialCursorLine.minY);
   expect(departingCursorLine.maxY).toBe(initialCursorLine.maxY);
@@ -1383,6 +1487,41 @@ test("keeps the cursor fixed while scrolling an inactive split", async ({ page }
   await expect(cursorLayer).toHaveAttribute("data-cursor-offset-row", "0.0000");
 });
 
+test("animates wheel scrolling in an inactive configured split", async ({ page }, testInfo) => {
+  test.skip(process.env.BROWSER_NVIM_E2E_CONFIGURED !== "1", "requires the configured system Neovim");
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await runNvimCommand(page, "edit client/scroll.ts", "scroll.ts");
+  await page.keyboard.type("500Gzz");
+  await runNvimCommand(page, "set splitright | vsplit", "scroll.ts");
+  await runNvimCommand(page, "wincmd h | echo 'browser inactive split ready'", "browser inactive split ready");
+  await page.clock.runFor(1_200);
+  await expect(page.getByTestId("nvim-cursor-layer")).toHaveAttribute("data-cursor-motion-state", "idle");
+  await pointAtGridCenter(page, 0.75);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+  await clearRedrawTrace(page);
+  await page.mouse.wheel(0, 100);
+  await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(3);
+  const trace = await readRedrawTrace(page);
+  expect(trace.semanticRegions.some((region) => region.left > 0), JSON.stringify(trace)).toBe(true);
+  await expect(scrollLayer, JSON.stringify(trace)).toHaveAttribute("data-scroll-state", "pending");
+  await advanceUntilScrollAnimating(page);
+  const firstFrame = await tiledScrollFrame(page);
+  expect(firstFrame.internalTransparentRows, JSON.stringify({ firstFrame, trace })).toBe(0);
+  expect(firstFrame.nonTransparentPixels).toBeGreaterThan(0);
+  await page.clock.runFor(40);
+  const secondFrame = await tiledScrollFrame(page);
+  expect(secondFrame.frameCount).toBeGreaterThan(firstFrame.frameCount);
+  expect(secondFrame.internalTransparentRows).toBe(0);
+  await page.screenshot({ path: testInfo.outputPath("inactive-split-wheel.png") });
+});
+
 test("animates synthetic semantic scrolling while excluding an overlapping float", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
@@ -1658,7 +1797,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     const trace = await readRedrawTrace(page);
     expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
     await advanceUntilScrollAnimating(page);
-    const frame = await tiledScrollFrame(page);
+    const frame = await tiledScrollFrame(page, fullyStationaryRows(trace));
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);
@@ -1680,7 +1819,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   expect(firstCursorTrace.semanticDeltas.every((delta) => delta === -1)).toBe(true);
   expect(firstCursorTrace.semanticGeometryObserved).toBe(true);
   await advanceUntilScrollAnimating(page);
-  const firstCursorFrame = await tiledScrollFrame(page);
+  const firstCursorFrame = await tiledScrollFrame(page, fullyStationaryRows(firstCursorTrace));
   expect(firstCursorFrame.internalTransparentRows).toBe(0);
   expect(firstCursorFrame.nonTransparentPixels).toBeGreaterThan(0);
   expect(firstCursorFrame.targetTranslationY).toBeGreaterThan(0);
@@ -1698,7 +1837,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     await advanceUntilScrollAnimating(page);
     expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
-    const frame = await tiledScrollFrame(page);
+    const frame = await tiledScrollFrame(page, fullyStationaryRows(trace));
     expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
     expect(frame.nonTransparentPixels).toBeGreaterThan(0);
     expect(frame.targetTranslationY).toBeGreaterThan(0);

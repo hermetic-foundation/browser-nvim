@@ -437,6 +437,50 @@ describe("redraw scroll tracking", () => {
     });
   });
 
+  it("uses measured wheel geometry only when Neovim has no semantic viewport result", () => {
+    const tracker = new RedrawScrollTracker();
+    tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
+    const fallback = [
+      1,
+      1000,
+      2,
+      6,
+      0,
+      0,
+      200,
+      1,
+      "browser.nvim.wheel-viewport-geometry",
+      1,
+      5,
+      0,
+      10,
+      [],
+    ];
+
+    expect(
+      tracker.observe([
+        ["grid_line", [1, 1, 0, [["changed", 0, 10]], false]],
+        ["win_viewport", fallback],
+        ["flush", []],
+      ]),
+    ).toMatchObject({
+      scroll: { grid: 1, top: 1, bottom: 5, left: 0, right: 10, rowDelta: 1 },
+      cancelAnimation: false,
+    });
+
+    expect(
+      tracker.observe([
+        ["grid_line", [1, 1, 0, [["changed", 0, 10]], false]],
+        [
+          "win_viewport",
+          fallback,
+          [2, 1000, 2, 6, 0, 0, 200, 1, "browser.nvim.viewport-geometry-blocked"],
+        ],
+        ["flush", []],
+      ]),
+    ).toEqual({ flushed: true, scroll: null, damage: [], cancelAnimation: true });
+  });
+
   it("prefers exact grid-copy geometry and rejects ambiguous semantic viewports", () => {
     const tracker = new RedrawScrollTracker();
     tracker.observe([["grid_resize", [1, 10, 6]], ["flush", []]]);
@@ -553,7 +597,7 @@ describe("smooth scroll math", () => {
     });
   });
 
-  it("fills the downward shadow of a fixed top float while content moves down", () => {
+  it("refills the translated hole of a fixed top float from ordered destination rows", () => {
     expect(
       scrollStationaryShadowDrawGeometry(
         SCROLL,
@@ -564,11 +608,11 @@ describe("smooth scroll math", () => {
       ),
     ).toEqual({
       sourceX: 30,
-      sourceY: 129,
+      sourceY: 105,
       width: 90,
-      height: 16,
+      height: 40,
       destinationX: 30,
-      destinationY: 80,
+      destinationY: 56,
     });
     expect(
       scrollStationaryShadowDrawGeometry(
@@ -721,6 +765,60 @@ describe("canvas scroll animation", () => {
       { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
       { kind: "clear", x: 60, y: 80, width: 30, height: 80 },
     ]);
+  });
+
+  it("accepts an initial scroll when a stationary mask crosses the outgoing viewport edge", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(
+      animator.prepare(
+        {
+          ...SCROLL,
+          rowDelta: 2,
+          stationaryRegions: [{ grid: 1, top: 2, bottom: 3, left: 2, right: 8 }],
+        },
+        METRICS,
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the cleaned post-render capture for destination rows and stationary fills", () => {
+    const base = new FakeCanvas();
+    base.width = 150;
+    base.height = 200;
+    const overlay = new FakeCanvas();
+    const destination = new FakeCanvas();
+    destination.width = 150;
+    destination.height = 200;
+    const animator = new CanvasScrollAnimator(
+      base as unknown as HTMLCanvasElement,
+      overlay as unknown as HTMLCanvasElement,
+      () => undefined,
+      new FakeAnimationDriver(),
+    );
+    const cursorDecorationRegions = [{ grid: 1, top: 2, bottom: 3, left: 2, right: 8 }];
+    animator.resize();
+    animator.commit(METRICS);
+
+    expect(
+      animator.prepare({ ...SCROLL, cursorDecorationRegions }, METRICS),
+    ).toBe(true);
+    expect(animator.pendingCursorDecorationRegions).toEqual(cursorDecorationRegions);
+    animator.commit(METRICS, destination as unknown as HTMLCanvasElement);
+    expect(animator.pendingCursorDecorationRegions).toEqual([]);
+    const destinationCopy = overlay.drawSources.at(-1) as unknown as FakeCanvas;
+    expect(destinationCopy.drawSources).toEqual([destination as unknown as CanvasImageSource]);
   });
 
   it("refuses stationary regions that escape their scroll viewport", () => {
@@ -932,10 +1030,11 @@ describe("canvas scroll animation", () => {
       ) as unknown as FakeCanvas;
     expect(retainedSource.operations.filter((operation) => operation.kind === "clear")).toEqual([
       { kind: "clear", x: 30, y: 40, width: 90, height: 40 },
+      { kind: "clear", x: 30, y: 40, width: 90, height: 80 },
     ]);
     expect(overlay.operations.filter((operation) => operation.kind === "clear").slice(-2)).toEqual([
       { kind: "clear", x: 0, y: 0, width: 150, height: 200 },
-      { kind: "clear", x: 30, y: 40, width: 90, height: 80 },
+      { kind: "clear", x: 30, y: 80, width: 90, height: 40 },
     ]);
     expect(overlay.dataset.scrollState).toBe("animating");
   });
