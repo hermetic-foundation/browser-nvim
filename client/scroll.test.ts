@@ -7,6 +7,7 @@ import {
   RedrawScrollTracker,
   scrollDrawGeometry,
   scrollIncomingDrawGeometry,
+  scrollStationaryShadowDrawGeometry,
   type GridScrollRegion,
 } from "./scroll";
 
@@ -532,6 +533,34 @@ describe("smooth scroll math", () => {
       targetTranslationY: 65,
     });
     expect(upward.destinationY + upward.height).toBe(40 + 16);
+  });
+
+  it("fills the downward shadow of a fixed top float while content moves down", () => {
+    expect(
+      scrollStationaryShadowDrawGeometry(
+        SCROLL,
+        { grid: 1, top: 1, bottom: 2, left: 2, right: 8 },
+        METRICS,
+        0.4,
+        1.625,
+      ),
+    ).toEqual({
+      sourceX: 30,
+      sourceY: 129,
+      width: 90,
+      height: 16,
+      destinationX: 30,
+      destinationY: 80,
+    });
+    expect(
+      scrollStationaryShadowDrawGeometry(
+        SCROLL,
+        { grid: 1, top: 1, bottom: 2, left: 2, right: 8 },
+        METRICS,
+        -0.4,
+        -1.625,
+      ),
+    ).toBeNull();
   });
 });
 

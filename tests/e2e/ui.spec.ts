@@ -297,6 +297,56 @@ async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
   });
 }
 
+async function transparentUpwardStationaryShadowPixels(
+  page: Page,
+  trace: RedrawProtocolTrace,
+): Promise<{ readonly pixels: number; readonly transparentPixels: number }> {
+  if (trace.stationaryRegionSets.length === 0) {
+    throw new Error("The redraw trace has no stationary regions");
+  }
+  return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const translationY = Number(canvas.dataset.scrollTranslationY ?? "0");
+    if (translationY <= 0) {
+      throw new Error("The sampled frame is not moving upward through the buffer");
+    }
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const rawShadows = JSON.parse(canvas.dataset.scrollStationaryShadows ?? "[]") as unknown;
+    if (!Array.isArray(rawShadows) || rawShadows.length === 0) {
+      throw new Error("The renderer reported no stationary mask shadows");
+    }
+    const shadows = rawShadows as Array<{
+      destinationX: number;
+      destinationY: number;
+      height: number;
+      width: number;
+    }>;
+    const leadingDestinationY = Math.max(...shadows.map((shadow) => shadow.destinationY));
+    const sampled = new Set<number>();
+    let transparentPixels = 0;
+    for (const shadow of shadows.filter((candidate) => candidate.destinationY === leadingDestinationY)) {
+      const startX = Math.max(0, shadow.destinationX);
+      const endX = Math.min(canvas.width, shadow.destinationX + shadow.width);
+      const startY = Math.max(0, shadow.destinationY);
+      const endY = Math.min(canvas.height, shadow.destinationY + shadow.height);
+      for (let y = startY; y < endY; y += 1) {
+        for (let x = startX; x < endX; x += 1) {
+          const pixel = y * canvas.width + x;
+          if (sampled.has(pixel)) {
+            continue;
+          }
+          sampled.add(pixel);
+          transparentPixels += (pixels[pixel * 4 + 3] ?? 0) === 0 ? 1 : 0;
+        }
+      }
+    }
+    return { pixels: sampled.size, transparentPixels };
+  });
+}
+
 async function cursorMotionSnapshot(page: Page): Promise<{
   readonly frameCount: number;
   readonly offsetRow: number;
@@ -1409,6 +1459,22 @@ test("animates synthetic semantic scrolling while excluding an overlapping float
   const finalContentTravel = (contentBeforeScroll.minY ?? 0) - (contentAfterScroll.minY ?? 0);
   expect(Math.abs(finalContentTravel - 3 * 20 * contentAfterScroll.pixelRatio)).toBeLessThanOrEqual(2);
   expect(await compositeColorBand(page, { blue: 255, green: 255, red: 0 })).toEqual(floatBeforeScroll);
+
+  const topBeforeUpwardScroll = await firstVisibleBufferLine(page);
+  await clearRedrawTrace(page);
+  await page.mouse.wheel(0, -100);
+  await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(-3);
+  const upwardTrace = await readRedrawTrace(page);
+  expect(upwardTrace.semanticGeometryObserved).toBe(true);
+  expect(upwardTrace.stationaryRegionSets.length).toBeGreaterThan(0);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+  await page.clock.runFor(40);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  expect(await firstVisibleBufferLine(page)).toBe(topBeforeUpwardScroll - 3);
+  const upwardShadow = await transparentUpwardStationaryShadowPixels(page, upwardTrace);
+  expect(upwardShadow.pixels).toBeGreaterThan(0);
+  expect(upwardShadow.transparentPixels).toBe(0);
+  expect(await compositeColorBand(page, { blue: 255, green: 255, red: 0 })).toEqual(floatBeforeScroll);
 });
 
 test("preserves configured scroll momentum while a stationary float mask moves", async ({ page }) => {
@@ -1546,6 +1612,72 @@ test("keeps the cursor synchronized across an interrupted Neovim scroll", async 
   await expect
     .poll(async () => Number((await mirror.textContent())?.match(/^line (\d+)/)?.[1]))
     .toBe(firstLine + 2);
+});
+
+test("keeps configured Treesitter context coherent during upward interruptions", async ({ page }, testInfo) => {
+  test.skip(process.env.BROWSER_NVIM_E2E_CONFIGURED !== "1", "requires the configured system Neovim");
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await page.getByTestId("nvim-input").focus();
+  await page.keyboard.press(":");
+  await page.keyboard.insertText("edit client/scroll.ts");
+  await page.keyboard.press("Enter");
+  await page.clock.runFor(500);
+  await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toContain("export interface");
+  await page.keyboard.type("1000Gzt");
+  await page.clock.runFor(1_200);
+  await pointAtGridCenter(page);
+  await page.screenshot({ path: testInfo.outputPath("up-00-idle.png") });
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+  for (let index = 0; index < 8; index += 1) {
+    await clearRedrawTrace(page);
+    await page.mouse.wheel(0, -100);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+    const trace = await readRedrawTrace(page);
+    await page.clock.runFor(40);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+    const shadow = await transparentUpwardStationaryShadowPixels(page, trace);
+    expect(shadow.pixels).toBeGreaterThan(0);
+    expect(shadow.transparentPixels, JSON.stringify({ shadow, trace })).toBe(0);
+    await page.screenshot({
+      path: testInfo.outputPath(`up-wheel-${String(index + 1).padStart(2, "0")}.png`),
+    });
+  }
+
+  await page.clock.runFor(1_200);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  const size = await page.locator("#size-label").textContent();
+  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  expect(rows).toBeGreaterThan(10);
+  const firstCursorTrace = (await moveUntilSemanticScroll(page, "k", rows)).trace;
+  expect(firstCursorTrace.semanticDeltas).toEqual([-1]);
+  expect(firstCursorTrace.semanticGeometryObserved).toBe(true);
+  await page.clock.runFor(80);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  let cursorShadow = await transparentUpwardStationaryShadowPixels(page, firstCursorTrace);
+  expect(cursorShadow.pixels).toBeGreaterThan(0);
+  expect(cursorShadow.transparentPixels).toBe(0);
+  for (let index = 0; index < 7; index += 1) {
+    await clearRedrawTrace(page);
+    await page.keyboard.press("k");
+    await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas).toContain(-1);
+    const trace = await readRedrawTrace(page);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+    await page.clock.runFor(40);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+    cursorShadow = await transparentUpwardStationaryShadowPixels(page, trace);
+    expect(cursorShadow.pixels).toBeGreaterThan(0);
+    expect(cursorShadow.transparentPixels).toBe(0);
+    await page.screenshot({
+      path: testInfo.outputPath(`up-cursor-${String(index + 1).padStart(2, "0")}.png`),
+    });
+  }
 });
 
 test("honors reduced motion for real Neovim grid scrolls", async ({ page }) => {

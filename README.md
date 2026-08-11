@@ -120,14 +120,17 @@ changing the test code:
 env -u NVIM \
 BROWSER_NVIM_NVIM=/run/current-system/sw/bin/nvim \
 BROWSER_NVIM_E2E_ARGS_JSON='[]' \
+BROWSER_NVIM_E2E_CONFIGURED=1 \
 nix develop -c npm exec -- playwright test tests/e2e/ui.spec.ts \
-  -g 'tiles every interrupted'
+  -g 'tiles every interrupted|configured Treesitter context'
 ```
 
 `BROWSER_NVIM_E2E_ARGS_JSON` replaces the E2E harness's default
-`["--clean", "-n", "-i", "NONE"]` arguments. The two tests inspect every
-sampled animation canvas for an internal transparent seam while repeatedly
-interrupting `j/k` cursor-follow and mouse-wheel scrolling in both directions.
+`["--clean", "-n", "-i", "NONE"]` arguments. The tests inspect every sampled
+animation canvas for an internal transparent seam while repeatedly interrupting
+`j/k` cursor-follow and mouse-wheel scrolling in both directions. The configured
+Treesitter-context case additionally checks the stationary summary's downward
+mask shadow during upward scrolling.
 
 ## Security
 

@@ -56,6 +56,15 @@ export interface ScrollIncomingDrawGeometry {
   readonly targetTranslationY: number;
 }
 
+export interface ScrollStationaryShadowDrawGeometry {
+  readonly sourceX: number;
+  readonly sourceY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly destinationX: number;
+  readonly destinationY: number;
+}
+
 interface MutableScrollEffect {
   scroll: GridScrollRegion | null;
   semanticScrollDelta: number | null;
@@ -702,6 +711,54 @@ export function scrollIncomingDrawGeometry(
   };
 }
 
+/** Fills the exposed edge of a translated stationary-region mask from the new viewport. */
+export function scrollStationaryShadowDrawGeometry(
+  scroll: GridScrollRegion,
+  stationaryRegion: GridDamageRegion,
+  metrics: RendererMetrics,
+  positionRows: number,
+  targetRows: number,
+): ScrollStationaryShadowDrawGeometry | null {
+  const viewport = scrollDrawGeometry(scroll, metrics, positionRows);
+  const stationary = scrollDrawGeometry(
+    { ...stationaryRegion, rowDelta: scroll.rowDelta },
+    metrics,
+    0,
+  );
+  const incoming = scrollIncomingDrawGeometry(scroll, metrics, positionRows, targetRows);
+  const translationY = viewport.translationY;
+  if (translationY === 0) {
+    return null;
+  }
+
+  const shadowTop =
+    translationY > 0 ? stationary.clipY + stationary.clipHeight : stationary.clipY + translationY;
+  const shadowBottom =
+    translationY > 0 ? stationary.clipY + stationary.clipHeight + translationY : stationary.clipY;
+  const viewportBottom = viewport.clipY + viewport.clipHeight;
+  const destinationY = Math.max(
+    shadowTop,
+    viewport.clipY,
+    viewport.clipY + incoming.translationY,
+  );
+  const destinationBottom = Math.min(
+    shadowBottom,
+    viewportBottom,
+    viewportBottom + incoming.translationY,
+  );
+  if (destinationBottom <= destinationY) {
+    return null;
+  }
+  return {
+    sourceX: stationary.clipX,
+    sourceY: destinationY - incoming.translationY,
+    width: stationary.clipWidth,
+    height: destinationBottom - destinationY,
+    destinationX: stationary.clipX,
+    destinationY,
+  };
+}
+
 function validForMetrics(scroll: GridScrollRegion, metrics: RendererMetrics): boolean {
   const stationaryRegions = scroll.stationaryRegions ?? [];
   return (
@@ -771,6 +828,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
+    this.overlayCanvas.dataset.scrollStationaryShadows = "[]";
     this.overlayCanvas.dataset.scrollAnimationCount = "0";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     this.overlayCanvas.dataset.lastScrollFrameCount = "0";
@@ -1057,6 +1115,31 @@ export class CanvasScrollAnimator {
         incoming.height,
       );
     }
+    const stationaryShadows: ScrollStationaryShadowDrawGeometry[] = [];
+    for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
+      const shadow = scrollStationaryShadowDrawGeometry(
+        active.scroll,
+        stationaryRegion,
+        metrics,
+        active.position,
+        active.target,
+      );
+      if (shadow !== null) {
+        stationaryShadows.push(shadow);
+        context.drawImage(
+          active.destination,
+          shadow.sourceX,
+          shadow.sourceY,
+          shadow.width,
+          shadow.height,
+          shadow.destinationX,
+          shadow.destinationY,
+          shadow.width,
+          shadow.height,
+        );
+      }
+    }
+    this.overlayCanvas.dataset.scrollStationaryShadows = JSON.stringify(stationaryShadows);
     for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
       const stationaryGeometry = scrollDrawGeometry(
         { ...stationaryRegion, rowDelta: active.scroll.rowDelta },
@@ -1104,6 +1187,7 @@ export class CanvasScrollAnimator {
     this.overlayCanvas.dataset.scrollTranslationY = "0";
     this.overlayCanvas.dataset.scrollIncomingTranslationY = "0";
     this.overlayCanvas.dataset.scrollTargetTranslationY = "0";
+    this.overlayCanvas.dataset.scrollStationaryShadows = "[]";
     this.overlayCanvas.dataset.scrollFrameCount = "0";
     if (resetVelocity) {
       this.pending = null;
