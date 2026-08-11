@@ -4,7 +4,7 @@ import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
 import { CanvasCursorDecorationAnimator, hasPrimaryCursorRowMove } from "./decoration";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
-import { resolveGridLayouts, screenGridPoint } from "./layout";
+import { composedGridText, resolveGridLayouts, screenGridPoint } from "./layout";
 import { LineScrollAnimator } from "./line_scroll";
 import {
   CompositionInput,
@@ -57,6 +57,7 @@ const lineScrollAnimator = new LineScrollAnimator(() => {
       renderer.metrics,
     );
   }
+  publishLineScrollDiagnostics();
   scheduleRender();
 });
 const cursorDecorationAnimator = new CanvasCursorDecorationAnimator(canvas, cursorDecorationCanvas);
@@ -74,6 +75,17 @@ let renderFrame: number | null = null;
 let resizeFrame: number | null = null;
 let activePointer: { readonly id: number; readonly button: "left" | "middle" | "right" } | null = null;
 let lastVisualBell = 0;
+
+function publishLineScrollDiagnostics(): void {
+  const diagnostics = lineScrollAnimator.diagnostics();
+  canvas.dataset.lineScrollState = diagnostics.animating ? "animating" : "idle";
+  canvas.dataset.lineScrollAnimationCount = String(diagnostics.animationCount);
+  canvas.dataset.lineScrollFrameCount = String(diagnostics.frameCount);
+  canvas.dataset.lastLineScrollFrameCount = String(diagnostics.lastFrameCount);
+  canvas.dataset.lineScrollPositions = JSON.stringify(Object.fromEntries(diagnostics.positions));
+  canvas.dataset.lineScrollLastDeltas = JSON.stringify(Object.fromEntries(diagnostics.lastDeltas));
+  canvas.dataset.lineScrollLastResetGrids = JSON.stringify(diagnostics.lastResetGrids);
+}
 
 function setStatus(state: "starting" | "ready" | "error" | "closed", label: string): void {
   status.dataset.state = state;
@@ -117,7 +129,8 @@ function positionInput(snapshot: NvimUiSnapshot): void {
 }
 
 function publishSnapshot(snapshot: NvimUiSnapshot): void {
-  mirror.textContent = snapshot.primaryText;
+  mirror.textContent =
+    snapshot.placements.size === 0 ? snapshot.primaryText : composedGridText(snapshot);
   const modeName = snapshot.mode.current?.name ?? snapshot.mode.name ?? "normal";
   modeLabel.textContent = modeName.toUpperCase();
   const grid = snapshot.primaryGrid;
@@ -171,6 +184,7 @@ function render(): void {
     cursorPoint,
   );
   publishSnapshot(snapshot);
+  publishLineScrollDiagnostics();
 }
 
 function scheduleRender(): void {
@@ -474,6 +488,7 @@ async function start(): Promise<void> {
         const snapshot = gridState.snapshot();
         if (snapshot.placements.size > 0) {
           lineScrollAnimator.synchronize(snapshot, events, resolveGridLayouts(snapshot));
+          publishLineScrollDiagnostics();
           cursorDecorationAnimator.cancel();
           scrollAnimator.cancel();
           pendingRenderRegions = null;

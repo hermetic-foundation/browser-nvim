@@ -990,8 +990,15 @@ export class NvimSession {
     if (!metadata.uiOptions.includes("ext_linegrid")) {
       throw new Error("This Neovim version does not support ext_linegrid");
     }
+    if (!metadata.uiOptions.includes("ext_multigrid")) {
+      throw new Error("This Neovim version does not support ext_multigrid");
+    }
 
-    await this.rpc.request("nvim_ui_attach", [columns, rows, { rgb: true, ext_linegrid: true }]);
+    await this.rpc.request("nvim_ui_attach", [
+      columns,
+      rows,
+      { rgb: true, ext_linegrid: true, ext_multigrid: true },
+    ]);
     this.attached = true;
     this.resolveReadyOnce();
     this.send({

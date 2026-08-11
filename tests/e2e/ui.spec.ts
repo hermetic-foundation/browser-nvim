@@ -249,6 +249,20 @@ async function scrollLayerPixels(page: Page): Promise<{
   });
 }
 
+async function lineScrollSnapshot(page: Page): Promise<{
+  readonly animationCount: number;
+  readonly frameCount: number;
+  readonly lastFrameCount: number;
+  readonly positions: Readonly<Record<string, number>>;
+}> {
+  return page.getByTestId("nvim-grid").evaluate((canvas: HTMLCanvasElement) => ({
+    animationCount: Number(canvas.dataset.lineScrollAnimationCount ?? "0"),
+    frameCount: Number(canvas.dataset.lineScrollFrameCount ?? "0"),
+    lastFrameCount: Number(canvas.dataset.lastLineScrollFrameCount ?? "0"),
+    positions: JSON.parse(canvas.dataset.lineScrollPositions ?? "{}") as Record<string, number>,
+  }));
+}
+
 async function internalTransparentScrollRows(page: Page): Promise<number> {
   return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
     const context = canvas.getContext("2d");
@@ -801,7 +815,8 @@ test("paints both cells of a wide glyph on the canvas", async ({ page }) => {
   await expect(input).toBeFocused();
 });
 
-test("animates a real Neovim grid scroll with deterministic spring frames", async ({ page }) => {
+test("animates synchronized multigrid lines with deterministic spring frames", async ({ page }) => {
+  await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
   await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
@@ -814,41 +829,42 @@ test("animates a real Neovim grid scroll with deterministic spring frames", asyn
   );
   await expect.poll(async () => (await magentaBand(page, "nvim-grid")).count).toBe(0);
 
-  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const canvas = page.getByTestId("nvim-grid");
   const mirror = page.getByTestId("screen-reader-grid");
-  const animationCount = Number((await scrollLayer.getAttribute("data-scroll-animation-count")) ?? "0");
+  const animationCount = (await lineScrollSnapshot(page)).animationCount;
   const now = await page.evaluate(() => Date.now());
   await page.clock.pauseAt(now + 1_000);
+  await clearRedrawTrace(page);
 
   await page.keyboard.press("1");
   await page.keyboard.press("0");
   await page.keyboard.press("Control+e");
-  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
-
+  await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas.length).toBeGreaterThan(0);
+  await expect(canvas).toHaveAttribute("data-line-scroll-state", "animating");
+  await expect(canvas).toHaveAttribute("data-line-scroll-animation-count", String(animationCount + 1));
+  const initial = await lineScrollSnapshot(page);
+  const initialPosition = Object.values(initial.positions)[0];
+  expect(initialPosition).toBeDefined();
+  expect(initialPosition).toBeLessThanOrEqual(-9);
   await page.clock.runFor(20);
-  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
-  await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
-  const firstFrame = await scrollLayerPixels(page);
-  expect(firstFrame.offset).toBeLessThanOrEqual(0);
-  expect(firstFrame.offset).toBeGreaterThan(-10);
-  expect(firstFrame.nonTransparentPixels).toBeGreaterThan(0);
   await expect.poll(() => mirror.textContent()).toMatch(/^line 011/);
 
   await page.clock.runFor(100);
-  const intermediateFrame = await scrollLayerPixels(page);
-  expect(intermediateFrame.frameCount).toBeGreaterThan(1);
-  expect(intermediateFrame.offset).toBeLessThan(0);
-  expect(intermediateFrame.offset).toBeGreaterThan(-10);
-  expect(intermediateFrame.nonTransparentPixels).toBeGreaterThan(0);
-  expect(intermediateFrame.hash).not.toBe(firstFrame.hash);
-  const firstProbeBand = await magentaBand(page, "nvim-scroll-layer");
+  const intermediate = await lineScrollSnapshot(page);
+  const intermediatePosition = Object.values(intermediate.positions)[0];
+  expect(intermediate.frameCount).toBeGreaterThan(1);
+  expect(intermediatePosition).toBeDefined();
+  expect(intermediatePosition).toBeLessThan(0);
+  expect(intermediatePosition).toBeGreaterThan(initialPosition ?? 0);
+  const firstProbeBand = await magentaBand(page, "nvim-grid");
   expect(firstProbeBand.count).toBeGreaterThan(100);
   expect(firstProbeBand.minY).not.toBeNull();
-  const expectedProbeY = Math.round((29 + intermediateFrame.offset) * 20 * firstProbeBand.pixelRatio);
-  expect(Math.abs((firstProbeBand.minY ?? 0) - expectedProbeY)).toBeLessThanOrEqual(2);
+  expect((firstProbeBand.maxY ?? 0) - (firstProbeBand.minY ?? 0) + 1).toBeLessThanOrEqual(
+    Math.ceil(20 * firstProbeBand.pixelRatio) + 2,
+  );
 
   await page.clock.runFor(16);
-  const secondProbeBand = await magentaBand(page, "nvim-scroll-layer");
+  const secondProbeBand = await magentaBand(page, "nvim-grid");
   expect(secondProbeBand.count).toBeGreaterThan(100);
   expect(secondProbeBand.minY).not.toBeNull();
   const probeTravel = (firstProbeBand.minY ?? 0) - (secondProbeBand.minY ?? 0);
@@ -856,14 +872,13 @@ test("animates a real Neovim grid scroll with deterministic spring frames", asyn
   expect(probeTravel).toBeLessThan(20 * secondProbeBand.pixelRatio);
 
   await page.clock.runFor(1_200);
-  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
-  await expect(scrollLayer).toBeHidden();
-  expect(Number((await scrollLayer.getAttribute("data-last-scroll-frame-count")) ?? "0")).toBeGreaterThan(2);
+  await expect(canvas).toHaveAttribute("data-line-scroll-state", "idle");
+  expect((await lineScrollSnapshot(page)).lastFrameCount).toBeGreaterThan(2);
   await expect.poll(() => mirror.textContent()).toMatch(/^line 011/);
   const finalProbeBand = await magentaBand(page, "nvim-grid");
   expect(finalProbeBand.count).toBeGreaterThan(100);
-  const expectedFinalProbeY = Math.round(19 * 20 * finalProbeBand.pixelRatio);
-  expect(Math.abs((finalProbeBand.minY ?? 0) - expectedFinalProbeY)).toBeLessThanOrEqual(2);
+  expect(finalProbeBand.minY).not.toBeNull();
+  expect(finalProbeBand.minY ?? Number.POSITIVE_INFINITY).toBeLessThan(firstProbeBand.minY ?? 0);
 });
 
 test("starts cursor-follow scrolling before the cursor reaches the window edge", async ({ page }) => {

@@ -114,3 +114,43 @@ export function screenGridPoint(
   const layout = layouts.find((candidate) => candidate.grid === grid);
   return layout === undefined ? null : { row: layout.row + row, column: layout.column + column };
 }
+
+/** Produces a screen-reader representation using the same back-to-front grid composition. */
+export function composedGridText(
+  snapshot: NvimUiSnapshot,
+  layouts: readonly ResolvedGridLayout[] = resolveGridLayouts(snapshot),
+): string {
+  const root = snapshot.grids.get(PRIMARY_GRID_ID);
+  if (root === undefined) {
+    return "";
+  }
+  const cells = Array.from({ length: root.height }, (_, row) =>
+    Array.from({ length: root.width }, (_, column) => root.rows[row]?.cells[column]?.text ?? " "),
+  );
+  for (const layout of layouts) {
+    if (layout.grid === PRIMARY_GRID_ID) {
+      continue;
+    }
+    const grid = snapshot.grids.get(layout.grid);
+    if (grid === undefined) {
+      continue;
+    }
+    const top = Math.round(layout.row);
+    const left = Math.round(layout.column);
+    for (let row = 0; row < grid.height; row += 1) {
+      const destination = cells[top + row];
+      const source = grid.rows[row];
+      if (destination === undefined || source === undefined) {
+        continue;
+      }
+      for (let column = 0; column < grid.width; column += 1) {
+        const destinationColumn = left + column;
+        const cell = source.cells[column];
+        if (destinationColumn >= 0 && destinationColumn < root.width && cell !== undefined) {
+          destination[destinationColumn] = cell.text;
+        }
+      }
+    }
+  }
+  return cells.map((row) => row.join("")).join("\n");
+}

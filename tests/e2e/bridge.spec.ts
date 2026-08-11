@@ -72,6 +72,7 @@ test("owns a real embedded Neovim UI session", async ({ page, request }) => {
 
   expect(ready.protocolVersion).toBe(1);
   expect(ready.uiOptions).toContain("ext_linegrid");
+  expect(ready.uiOptions).toContain("ext_multigrid");
   expect(ready.version.major).toBeGreaterThanOrEqual(0);
 
   await expect
@@ -102,9 +103,9 @@ test("owns a real embedded Neovim UI session", async ({ page, request }) => {
       const response = await request.get("/api/test/sessions");
       const sessions = (await response.json()) as SessionDiagnostics[];
       const ui = sessions[0]?.uis[0];
-      return [ui?.width, ui?.height, ui?.rgb, ui?.ext_linegrid];
+      return [ui?.width, ui?.height, ui?.rgb, ui?.ext_linegrid, ui?.ext_multigrid];
     })
-    .toEqual([93, 31, true, true]);
+    .toEqual([93, 31, true, true, true]);
 
   await page.close();
   await expect

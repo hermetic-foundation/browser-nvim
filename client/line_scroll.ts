@@ -22,6 +22,16 @@ interface WindowLineState {
   velocity: number;
 }
 
+export interface LineScrollDiagnostics {
+  readonly animating: boolean;
+  readonly animationCount: number;
+  readonly frameCount: number;
+  readonly lastFrameCount: number;
+  readonly positions: ReadonlyMap<number, number>;
+  readonly lastDeltas: ReadonlyMap<number, number>;
+  readonly lastResetGrids: readonly number[];
+}
+
 const DEFAULT_DRIVER: AnimationDriver = {
   now: () => performance.now(),
   requestFrame: (callback) => requestAnimationFrame(callback),
@@ -101,6 +111,11 @@ export class LineScrollAnimator {
   private frameHandle: number | null = null;
   private lastTimestamp = 0;
   private reducedMotion = false;
+  private animationCount = 0;
+  private frameCount = 0;
+  private lastFrameCount = 0;
+  private lastDeltas: ReadonlyMap<number, number> = new Map();
+  private lastResetGrids: readonly number[] = [];
 
   public constructor(
     private readonly onFrame: () => void,
@@ -114,7 +129,9 @@ export class LineScrollAnimator {
     events: readonly unknown[],
     layouts: readonly ResolvedGridLayout[],
   ): void {
+    const wasMoving = this.hasMotion();
     const deltas = multigridScrollDeltas(events, layouts);
+    const resetGrids: number[] = [];
     const live = new Set<number>();
 
     for (const layout of layouts) {
@@ -147,6 +164,9 @@ export class LineScrollAnimator {
         const delta = deltas.get(layout.grid) ?? 0;
         const result = state.history.sync(rows, delta);
         if (result.reset || this.reducedMotion) {
+          if (result.reset) {
+            resetGrids.push(layout.grid);
+          }
           state.position = 0;
           state.velocity = 0;
         } else if (delta !== 0) {
@@ -157,6 +177,8 @@ export class LineScrollAnimator {
         }
       }
     }
+    this.lastDeltas = deltas;
+    this.lastResetGrids = resetGrids;
 
     for (const grid of this.states.keys()) {
       if (!live.has(grid)) {
@@ -164,6 +186,10 @@ export class LineScrollAnimator {
       }
     }
     if (this.hasMotion()) {
+      if (!wasMoving) {
+        this.animationCount += 1;
+        this.frameCount = 0;
+      }
       this.startFrameClock();
     } else {
       this.stopFrameClock();
@@ -187,6 +213,18 @@ export class LineScrollAnimator {
     return -(this.states.get(grid)?.position ?? 0);
   }
 
+  public diagnostics(): LineScrollDiagnostics {
+    return {
+      animating: this.hasMotion(),
+      animationCount: this.animationCount,
+      frameCount: this.frameCount,
+      lastFrameCount: this.lastFrameCount,
+      positions: new Map([...this.states].map(([grid, state]) => [grid, state.position])),
+      lastDeltas: this.lastDeltas,
+      lastResetGrids: this.lastResetGrids,
+    };
+  }
+
   public setReducedMotion(reduced: boolean): void {
     this.reducedMotion = reduced;
     if (reduced) {
@@ -195,6 +233,10 @@ export class LineScrollAnimator {
   }
 
   public snap(): void {
+    if (this.frameCount > 0) {
+      this.lastFrameCount = this.frameCount;
+    }
+    this.frameCount = 0;
     for (const state of this.states.values()) {
       state.position = 0;
       state.velocity = 0;
@@ -205,6 +247,10 @@ export class LineScrollAnimator {
 
   public reset(): void {
     this.states.clear();
+    this.frameCount = 0;
+    this.lastFrameCount = 0;
+    this.lastDeltas = new Map();
+    this.lastResetGrids = [];
     this.stopFrameClock();
     this.onFrame();
   }
@@ -239,6 +285,7 @@ export class LineScrollAnimator {
       Math.max(0, (timestamp - this.lastTimestamp) / 1_000),
     );
     this.lastTimestamp = timestamp;
+    this.frameCount += 1;
     for (const state of this.states.values()) {
       const distance = Math.abs(state.position);
       const catchUpFactor = Math.min(2.5, 1 + distance / 4);
@@ -258,8 +305,13 @@ export class LineScrollAnimator {
         state.velocity = 0;
       }
     }
+    const moving = this.hasMotion();
+    if (!moving) {
+      this.lastFrameCount = this.frameCount;
+      this.frameCount = 0;
+    }
     this.onFrame();
-    if (this.hasMotion()) {
+    if (moving) {
       this.frameHandle = this.driver.requestFrame((nextTimestamp) => this.step(nextTimestamp));
     }
   }

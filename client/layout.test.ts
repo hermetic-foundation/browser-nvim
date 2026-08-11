@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { NvimGridState } from "./grid";
-import { resolveGridLayouts, screenGridPoint } from "./layout";
+import { composedGridText, resolveGridLayouts, screenGridPoint } from "./layout";
 
 describe("multigrid layout resolution", () => {
   it("orders normal windows and recursively anchored floats back to front", () => {
@@ -51,5 +51,20 @@ describe("multigrid layout resolution", () => {
     ]);
 
     expect(resolveGridLayouts(state.snapshot()).map((layout) => layout.grid)).toEqual([1]);
+  });
+
+  it("composes visible window text over the root grid for assistive technology", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 6, 3], [2, 3, 2], [3, 2, 1]],
+      ["grid_line", [1, 0, 0, [[".", 0, 6]], false], [1, 1, 0, [[".", 0, 6]], false], [1, 2, 0, [[".", 0, 6]], false]],
+      ["grid_line", [2, 0, 0, [["A"], ["B"], ["C"]], false], [2, 1, 0, [["D"], ["E"], ["F"]], false]],
+      ["grid_line", [3, 0, 0, [["X"], ["Y"]], false]],
+      ["win_pos", [2, 1000, 1, 1, 3, 2]],
+      ["win_float_pos", [3, 1001, "NW", 1, 1, 2, true, 50]],
+      ["flush", []],
+    ]);
+
+    expect(composedGridText(state.snapshot())).toBe("......\n.AXY..\n.DEF..");
   });
 });
