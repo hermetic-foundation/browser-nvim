@@ -112,6 +112,23 @@ It builds the installable package, type-checks, lints, runs unit tests, and
 drives Chromium through the installed package wrapper against a real Neovim
 process. For a faster iteration inside `nix develop`, use `npm run check`.
 
+The hermetic browser tests use `--clean` by default. The configuration-agnostic
+scroll artifact tests can also exercise the system Neovim configuration without
+changing the test code:
+
+```sh
+env -u NVIM \
+BROWSER_NVIM_NVIM=/run/current-system/sw/bin/nvim \
+BROWSER_NVIM_E2E_ARGS_JSON='[]' \
+nix develop -c npm exec -- playwright test tests/e2e/ui.spec.ts \
+  -g 'tiles every interrupted'
+```
+
+`BROWSER_NVIM_E2E_ARGS_JSON` replaces the E2E harness's default
+`["--clean", "-n", "-i", "NONE"]` arguments. The two tests inspect every
+sampled animation canvas for an internal transparent seam while repeatedly
+interrupting `j/k` cursor-follow and mouse-wheel scrolling in both directions.
+
 ## Security
 
 The default loopback bind is intentional. A connected browser can control a

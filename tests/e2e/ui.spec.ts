@@ -127,7 +127,7 @@ async function readRedrawTrace(page: Page): Promise<RedrawProtocolTrace> {
 
 async function moveUntilSemanticScroll(
   page: Page,
-  key: "ArrowDown" | "ArrowUp",
+  key: "ArrowDown" | "ArrowUp" | "j" | "k",
   maximumMoves: number,
 ): Promise<SemanticMoveResult> {
   for (let move = 0; move < maximumMoves; move += 1) {
@@ -251,6 +251,49 @@ async function internalTransparentScrollRows(page: Page): Promise<number> {
       return 0;
     }
     return occupiedRows.slice(first, last + 1).filter((occupied) => !occupied).length;
+  });
+}
+
+interface TiledScrollFrame {
+  readonly frameCount: number;
+  readonly internalTransparentRows: number;
+  readonly nonTransparentPixels: number;
+  readonly offset: number;
+  readonly targetTranslationY: number;
+}
+
+async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
+  return page.getByTestId("nvim-scroll-layer").evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext("2d");
+    if (context === null) {
+      throw new Error("Canvas 2D rendering is unavailable");
+    }
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    const occupiedRows: boolean[] = [];
+    let nonTransparentPixels = 0;
+    for (let y = 0; y < canvas.height; y += 1) {
+      let occupied = false;
+      for (let x = 0; x < canvas.width; x += 1) {
+        const index = (y * canvas.width + x) * 4;
+        const alpha = pixels[index + 3] ?? 0;
+        occupied ||= alpha !== 0;
+        nonTransparentPixels += alpha === 0 ? 0 : 1;
+      }
+      occupiedRows.push(occupied);
+    }
+    const first = occupiedRows.indexOf(true);
+    const last = occupiedRows.lastIndexOf(true);
+    const internalTransparentRows =
+      first < 0 || last < first
+        ? 0
+        : occupiedRows.slice(first, last + 1).filter((occupied) => !occupied).length;
+    return {
+      frameCount: Number(canvas.dataset.scrollFrameCount ?? "0"),
+      internalTransparentRows,
+      nonTransparentPixels,
+      offset: Number(canvas.dataset.scrollOffset ?? "0"),
+      targetTranslationY: Number(canvas.dataset.scrollTargetTranslationY ?? "0"),
+    };
   });
 }
 
@@ -702,6 +745,107 @@ test("starts cursor-follow scrolling before the cursor reaches the window edge",
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
   await expect.poll(() => page.getByTestId("screen-reader-grid").textContent()).toMatch(/^line 002/);
+});
+
+test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.setViewportSize({ width: 680, height: 580 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  const size = await page.locator("#size-label").textContent();
+  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  expect(rows).toBeGreaterThan(10);
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  const downStart = await moveUntilSemanticScroll(page, "j", rows);
+  expect(downStart.trace.gridScrollObserved || downStart.trace.semanticGeometryObserved).toBe(true);
+  const downFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
+  for (let index = 0; index < 6; index += 1) {
+    await page.keyboard.press("j");
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+    await page.clock.runFor(20);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+    downFrames.push(await tiledScrollFrame(page));
+  }
+
+  expect(downFrames.every((frame) => frame.internalTransparentRows === 0)).toBe(true);
+  expect(downFrames.every((frame) => frame.nonTransparentPixels > 0)).toBe(true);
+  expect(Math.min(...downFrames.map((frame) => frame.offset))).toBeLessThan(0);
+  expect(Math.min(...downFrames.map((frame) => frame.targetTranslationY))).toBeLessThan(-20);
+
+  await page.clock.runFor(1_200);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  await page.keyboard.type("100Gzz");
+  await page.clock.runFor(1_200);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+
+  const upStart = await moveUntilSemanticScroll(page, "k", rows);
+  expect(upStart.trace.gridScrollObserved || upStart.trace.semanticGeometryObserved).toBe(true);
+  const upFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
+  for (let index = 0; index < 6; index += 1) {
+    await page.keyboard.press("k");
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+    await page.clock.runFor(20);
+    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+    upFrames.push(await tiledScrollFrame(page));
+  }
+
+  expect(upFrames.every((frame) => frame.internalTransparentRows === 0)).toBe(true);
+  expect(upFrames.every((frame) => frame.nonTransparentPixels > 0)).toBe(true);
+  expect(Math.max(...upFrames.map((frame) => frame.offset))).toBeGreaterThan(0);
+  expect(Math.max(...upFrames.map((frame) => frame.targetTranslationY))).toBeGreaterThan(20);
+});
+
+test("tiles every interrupted mouse-wheel frame", async ({ page }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 680, height: 580 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+  await page.keyboard.type("100Gzz");
+  await page.clock.runFor(1_200);
+
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  await pointAtGridCenter(page);
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  const sampleWheelFrames = async (deltaY: number): Promise<TiledScrollFrame[]> => {
+    const frames: TiledScrollFrame[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const animationCount = Number(await scrollLayer.getAttribute("data-scroll-animation-count"));
+      await page.mouse.wheel(0, deltaY);
+      await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
+      await page.clock.runFor(20);
+      await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+      await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
+      frames.push(await tiledScrollFrame(page));
+      await page.clock.runFor(16);
+      await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+      frames.push(await tiledScrollFrame(page));
+    }
+    return frames;
+  };
+
+  const downFrames = await sampleWheelFrames(100);
+  expect(downFrames.every((frame) => frame.internalTransparentRows === 0)).toBe(true);
+  expect(downFrames.every((frame) => frame.nonTransparentPixels > 0)).toBe(true);
+  expect(Math.min(...downFrames.map((frame) => frame.offset))).toBeLessThan(-0.5);
+  expect(Math.min(...downFrames.map((frame) => frame.targetTranslationY))).toBeLessThan(-60);
+
+  await page.clock.runFor(1_200);
+  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
+  const upFrames = await sampleWheelFrames(-100);
+  expect(upFrames.every((frame) => frame.internalTransparentRows === 0)).toBe(true);
+  expect(upFrames.every((frame) => frame.nonTransparentPixels > 0)).toBe(true);
+  expect(Math.max(...upFrames.map((frame) => frame.offset))).toBeGreaterThan(0.5);
+  expect(Math.max(...upFrames.map((frame) => frame.targetTranslationY))).toBeGreaterThan(60);
 });
 
 test("animates ordinary cursor movement in the synthetic full-repaint fixture", async ({ page }) => {
