@@ -9,6 +9,7 @@ const MAX_FRAME_DELTA_SECONDS = 0.1;
 const MIN_SEMANTIC_VIEWPORT_WIDTH_RATIO = 0.75;
 const VIEWPORT_GEOMETRY_BLOCKED_MARKER = "browser.nvim.viewport-geometry-blocked";
 const VIEWPORT_GEOMETRY_MARKER = "browser.nvim.viewport-geometry";
+const WHEEL_VIEWPORT_GEOMETRY_MARKER = "browser.nvim.wheel-viewport-geometry";
 
 export interface GridScrollRegion {
   readonly grid: number;
@@ -72,6 +73,7 @@ interface MutableScrollEffect {
   semanticScrollCount: number;
   semanticGeometryBlocked: boolean;
   semanticGeometry: ViewportGeometry | null;
+  semanticWheelFallback: boolean;
   cursorRow: number | null | undefined;
   invalid: boolean;
   damage: GridDamageRegion[];
@@ -117,6 +119,7 @@ function emptyEffect(): MutableScrollEffect {
     semanticScrollCount: 0,
     semanticGeometryBlocked: false,
     semanticGeometry: null,
+    semanticWheelFallback: false,
     cursorRow: undefined,
     invalid: false,
     damage: [],
@@ -470,7 +473,10 @@ function parseViewportGeometry(
   if (parameters[8] === VIEWPORT_GEOMETRY_BLOCKED_MARKER) {
     return "blocked";
   }
-  if (parameters[8] !== VIEWPORT_GEOMETRY_MARKER) {
+  if (
+    parameters[8] !== VIEWPORT_GEOMETRY_MARKER &&
+    parameters[8] !== WHEEL_VIEWPORT_GEOMETRY_MARKER
+  ) {
     return null;
   }
   const [top, bottom, left, right, rawStationaryRegions] = parameters.slice(9, 14);
@@ -661,6 +667,17 @@ export class RedrawScrollTracker {
             this.pending.invalid = true;
             this.pending.scroll = null;
           } else {
+            const wheelFallback = parameters[8] === WHEEL_VIEWPORT_GEOMETRY_MARKER;
+            if (wheelFallback && (this.pending.semanticScrollCount > 0 || this.pending.semanticGeometryBlocked)) {
+              continue;
+            }
+            if (!wheelFallback && this.pending.semanticWheelFallback) {
+              this.pending.semanticScrollCount = 0;
+              this.pending.semanticScrollDelta = null;
+              this.pending.semanticGeometry = null;
+              this.pending.semanticGeometryBlocked = false;
+              this.pending.semanticWheelFallback = false;
+            }
             const geometry = parseViewportGeometry(parameters);
             if (geometry === "invalid") {
               this.pending.invalid = true;
@@ -672,6 +689,7 @@ export class RedrawScrollTracker {
             }
             this.pending.semanticScrollCount += 1;
             this.pending.semanticScrollDelta ??= scrollDelta;
+            this.pending.semanticWheelFallback = wheelFallback;
             if (geometry !== "blocked") {
               this.pending.semanticGeometry ??= geometry;
             }
@@ -802,7 +820,7 @@ export function scrollIncomingDrawGeometry(
   };
 }
 
-/** Fills the exposed edge of a translated stationary mask with correctly ordered destination rows. */
+/** Refills a translated stationary-mask hole with correctly ordered destination rows. */
 export function scrollStationaryShadowDrawGeometry(
   scroll: GridScrollRegion,
   stationaryRegion: GridDamageRegion,
@@ -822,10 +840,8 @@ export function scrollStationaryShadowDrawGeometry(
     return null;
   }
 
-  const shadowTop =
-    translationY > 0 ? stationary.clipY + stationary.clipHeight : stationary.clipY + translationY;
-  const shadowBottom =
-    translationY > 0 ? stationary.clipY + stationary.clipHeight + translationY : stationary.clipY;
+  const shadowTop = stationary.clipY + translationY;
+  const shadowBottom = shadowTop + stationary.clipHeight;
   const viewportBottom = viewport.clipY + viewport.clipHeight;
   const destinationY = Math.max(shadowTop, viewport.clipY, viewport.clipY + incoming.translationY);
   const destinationBottom = Math.min(
@@ -870,6 +886,25 @@ function validForMetrics(scroll: GridScrollRegion, metrics: RendererMetrics): bo
   );
 }
 
+function maskedTravelAvailable(
+  scroll: GridScrollRegion,
+  targetRows: number,
+  maskRegions: readonly GridDamageRegion[],
+): boolean {
+  return maskRegions.every((region) => {
+    if (region.grid !== scroll.grid) {
+      return true;
+    }
+    if (targetRows > 0) {
+      return region.bottom >= scroll.bottom || region.bottom + targetRows <= scroll.bottom;
+    }
+    if (targetRows < 0) {
+      return region.top <= scroll.top || region.top + targetRows >= scroll.top;
+    }
+    return true;
+  });
+}
+
 export class CanvasScrollAnimator {
   private readonly context: CanvasRenderingContext2D;
   private readonly driver: AnimationDriver;
@@ -886,6 +921,10 @@ export class CanvasScrollAnimator {
     return this.active !== null && cursorInScrollRegion(cursor, this.active.scroll)
       ? this.viewportOffsetRows
       : 0;
+  }
+
+  public get pendingCursorDecorationRegions(): readonly GridDamageRegion[] {
+    return this.pending?.scroll.cursorDecorationRegions ?? [];
   }
 
   public constructor(
@@ -974,18 +1013,19 @@ export class CanvasScrollAnimator {
       }
       const rowDelta = this.pending.scroll.rowDelta + scroll.rowDelta;
       const target = this.pending.target - scroll.rowDelta;
+      const maskRegions = normalizedStationaryRegions([
+        ...this.pending.maskRegions,
+        ...(scroll.stationaryRegions ?? []),
+      ]);
       if (rowDelta === 0) {
         this.cancel();
         return false;
       }
       if (
         Math.abs(rowDelta) >= scroll.bottom - scroll.top ||
-        Math.abs(target) >= scroll.bottom - scroll.top
+        Math.abs(target) >= scroll.bottom - scroll.top ||
+        !maskedTravelAvailable(scroll, target, maskRegions)
       ) {
-        const maskRegions = normalizedStationaryRegions([
-          ...this.pending.maskRegions,
-          ...(scroll.stationaryRegions ?? []),
-        ]);
         this.pending = {
           maskRegions,
           position: 0,
@@ -1004,12 +1044,14 @@ export class CanvasScrollAnimator {
       this.pending = {
         ...this.pending,
         scroll: { ...scroll, rowDelta },
-        maskRegions: normalizedStationaryRegions([
-          ...this.pending.maskRegions,
-          ...(scroll.stationaryRegions ?? []),
-        ]),
+        maskRegions,
         target,
       };
+      this.maskStationaryRegions(
+        this.pending.source,
+        { ...scroll, stationaryRegions: this.pending.maskRegions },
+        metrics,
+      );
       this.overlayCanvas.dataset.scrollState = "pending";
       return true;
     }
@@ -1027,7 +1069,10 @@ export class CanvasScrollAnimator {
       ]);
       target += active.target;
       velocity = active.velocity;
-      if (Math.abs(target) >= scroll.bottom - scroll.top) {
+      if (
+        Math.abs(target) >= scroll.bottom - scroll.top ||
+        !maskedTravelAvailable(scroll, target, maskRegions)
+      ) {
         source = this.maskStationaryRegions(
           sourceOverride ?? this.captureBase(),
           { ...scroll, stationaryRegions: maskRegions },
@@ -1036,7 +1081,11 @@ export class CanvasScrollAnimator {
         position = 0;
         target = -scroll.rowDelta;
       } else {
-        source = active.source;
+        source = this.maskStationaryRegions(
+          active.source,
+          { ...scroll, stationaryRegions: maskRegions },
+          metrics,
+        );
         position = active.position;
       }
       this.stopActive(false);
@@ -1059,7 +1108,7 @@ export class CanvasScrollAnimator {
   }
 
   /** Starts a prepared transition after the final grid has been painted. */
-  public commit(metrics: RendererMetrics): void {
+  public commit(metrics: RendererMetrics, destinationOverride?: HTMLCanvasElement): void {
     this.metrics = metrics;
     const pending = this.pending;
     this.pending = null;
@@ -1092,7 +1141,7 @@ export class CanvasScrollAnimator {
 
     const animationCount = Number(this.overlayCanvas.dataset.scrollAnimationCount ?? "0") + 1;
     this.refreshDestinationOnCommit = false;
-    const stationaryFill = this.captureBase();
+    const stationaryFill = destinationOverride ?? this.captureBase();
     this.active = {
       ...pending,
       destination: this.maskStationaryRegions(
@@ -1284,7 +1333,7 @@ export class CanvasScrollAnimator {
         );
       }
     }
-    for (const stationaryRegion of active.maskRegions) {
+    for (const stationaryRegion of active.scroll.stationaryRegions ?? []) {
       const stationaryGeometry = scrollDrawGeometry(
         { ...stationaryRegion, rowDelta: active.scroll.rowDelta },
         metrics,

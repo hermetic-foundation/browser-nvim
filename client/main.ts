@@ -117,10 +117,15 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
 function render(): void {
   renderFrame = null;
   const snapshot = renderer.render(gridState, pendingRenderRegions);
+  const cursorDecorationRegions = scrollAnimator.pendingCursorDecorationRegions;
+  const scrollDestination =
+    cursorDecorationRegions.length === 0
+      ? undefined
+      : renderer.captureScrollSource(gridState, cursorDecorationRegions);
   pendingRenderRegions = [];
   lastRenderedRevision = snapshot.revision;
   cursorDecorationAnimator.commit();
-  scrollAnimator.commit(renderer.metrics);
+  scrollAnimator.commit(renderer.metrics, scrollDestination);
   cursorAnimator.commit(
     renderer.metrics,
     snapshot.cursor,
