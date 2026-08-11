@@ -129,8 +129,8 @@ nix develop -c npm exec -- playwright test tests/e2e/ui.spec.ts \
 `["--clean", "-n", "-i", "NONE"]` arguments. The tests inspect every sampled
 animation canvas for an internal transparent seam while repeatedly interrupting
 `j/k` cursor-follow and mouse-wheel scrolling in both directions. The configured
-Treesitter-context case additionally checks the stationary summary's downward
-mask shadow during upward scrolling.
+Treesitter-context case additionally checks every sampled upward frame for full
+tiling and extra cursor-line trails while retaining screenshots for visual review.
 
 ## Security
 

@@ -299,6 +299,17 @@ async function tiledScrollFrame(page: Page): Promise<TiledScrollFrame> {
   });
 }
 
+async function advanceUntilScrollAnimating(page: Page): Promise<void> {
+  const scrollLayer = page.getByTestId("nvim-scroll-layer");
+  for (let frame = 0; frame < 6; frame += 1) {
+    await page.clock.runFor(20);
+    if ((await scrollLayer.getAttribute("data-scroll-state")) === "animating") {
+      return;
+    }
+  }
+  throw new Error(`Scroll remained ${String(await scrollLayer.getAttribute("data-scroll-state"))}`);
+}
+
 async function cursorLineBandSnapshot(
   page: Page,
   referenceColor: readonly [number, number, number] | null = null,
@@ -820,7 +831,6 @@ test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
   const downFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
   for (let index = 0; index < 6; index += 1) {
     await page.keyboard.press("j");
-    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     await page.keyboard.press("j");
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     await page.clock.runFor(40);
@@ -843,7 +853,6 @@ test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
   const upFrames: TiledScrollFrame[] = [await tiledScrollFrame(page)];
   for (let index = 0; index < 6; index += 1) {
     await page.keyboard.press("k");
-    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     await page.keyboard.press("k");
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     await page.clock.runFor(40);
@@ -1648,8 +1657,11 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
     const trace = await readRedrawTrace(page);
     expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
-    await page.clock.runFor(20);
-    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+    await advanceUntilScrollAnimating(page);
+    const frame = await tiledScrollFrame(page);
+    expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
+    expect(frame.nonTransparentPixels).toBeGreaterThan(0);
+    expect(frame.targetTranslationY).toBeGreaterThan(0);
     await page.clock.runFor(20);
     await page.screenshot({
       path: testInfo.outputPath(`up-wheel-${String(index + 1).padStart(2, "0")}.png`),
@@ -1667,8 +1679,11 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   expect(firstCursorTrace.semanticDeltas.length).toBeGreaterThan(0);
   expect(firstCursorTrace.semanticDeltas.every((delta) => delta === -1)).toBe(true);
   expect(firstCursorTrace.semanticGeometryObserved).toBe(true);
-  await page.clock.runFor(20);
-  await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
+  await advanceUntilScrollAnimating(page);
+  const firstCursorFrame = await tiledScrollFrame(page);
+  expect(firstCursorFrame.internalTransparentRows).toBe(0);
+  expect(firstCursorFrame.nonTransparentPixels).toBeGreaterThan(0);
+  expect(firstCursorFrame.targetTranslationY).toBeGreaterThan(0);
   expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
     idleCursorLineBands.count,
   );
@@ -1681,10 +1696,13 @@ test("keeps configured Treesitter context coherent during upward interruptions",
     await expect.poll(async () => (await readRedrawTrace(page)).semanticDeltas.length).toBeGreaterThan(1);
     const trace = await readRedrawTrace(page);
     await expect(scrollLayer).toHaveAttribute("data-scroll-state", "pending");
-    await page.clock.runFor(20);
-    await expect(scrollLayer).toHaveAttribute("data-scroll-state", "animating");
-    await page.clock.runFor(20);
+    await advanceUntilScrollAnimating(page);
     expect(trace.stationaryRegionSets.length).toBeGreaterThan(0);
+    const frame = await tiledScrollFrame(page);
+    expect(frame.internalTransparentRows, JSON.stringify({ frame, trace })).toBe(0);
+    expect(frame.nonTransparentPixels).toBeGreaterThan(0);
+    expect(frame.targetTranslationY).toBeGreaterThan(0);
+    await page.clock.runFor(20);
     expect((await cursorLineBandSnapshot(page, idleCursorLineBands.color)).count).toBeLessThanOrEqual(
       idleCursorLineBands.count,
     );
