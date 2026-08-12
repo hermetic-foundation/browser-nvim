@@ -67,7 +67,15 @@ test("profiles animation cadence and canvas work", async ({ page }, testInfo) =>
     Math.max(...animated.map((sample) => sample.render.animatedBackgroundCells)) * 1.2,
   );
   expect(snapshot?.summary.animationFrameIntervalMs.median ?? 0).toBeGreaterThan(0);
+  expect(snapshot?.summary.animationFrameLatencyMs.median ?? Number.POSITIVE_INFINITY).toBeLessThan(
+    12,
+  );
   expect(snapshot?.summary.renderMs.maximum ?? 0).toBeLessThan(1_000);
+  const cacheHitFrames = animated.filter(
+    (sample) => sample.render.animatedCacheHits > 0 && sample.eventCount === 0,
+  );
+  expect(cacheHitFrames.length).toBeGreaterThanOrEqual(2);
+  expect(cacheHitFrames.every((sample) => sample.render.animatedGrids > 0)).toBe(true);
 
   await testInfo.attach("frame-performance.json", {
     body: JSON.stringify(snapshot, null, 2),

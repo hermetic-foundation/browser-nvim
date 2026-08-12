@@ -148,7 +148,8 @@ window.__browserNvimPerformance.reset();
 window.__browserNvimPerformance.snapshot();
 ```
 
-The snapshot reports median, p95, and maximum timings plus per-frame grid, cell,
+The snapshot reports median, p95, and maximum timings, including the latency from
+an animation callback to its completed canvas paint, plus per-frame grid, cell,
 background-fill, glyph, decoration, and highlight-lookup counts. The same capture
 is exercised by Playwright in `tests/e2e/performance.spec.ts` for both clean and
 configured Neovim sessions.

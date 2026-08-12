@@ -26,23 +26,26 @@ describe("frame performance monitor", () => {
     monitor.recordAnimationFrame(100);
     monitor.recordRedraw(2, 0.75, 15);
     monitor.recordRedraw(3, 1.25, 20);
+    now = 116.5;
     monitor.recordAnimationFrame(116.5);
-    now = 20;
+    now = 122.5;
     monitor.recordRender(4, render);
 
     expect(monitor.snapshot()).toMatchObject({
       samples: [
         {
+          animationFrameLatencyMs: 6,
           animationFrameIntervalMs: 16.5,
           eventCount: 35,
           historySyncMs: 2,
           redrawMs: 5,
           render,
           renderMs: 4,
-          timestamp: 20,
+          timestamp: 122.5,
         },
       ],
       summary: {
+        animationFrameLatencyMs: { maximum: 6, median: 6, p95: 6 },
         animationFrameIntervalMs: { maximum: 16.5, median: 16.5, p95: 16.5 },
         renderMs: { maximum: 4, median: 4, p95: 4 },
       },
