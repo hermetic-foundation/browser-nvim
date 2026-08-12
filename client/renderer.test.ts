@@ -154,7 +154,7 @@ describe("canvas renderer helpers", () => {
     expect(redrawRenderDamage([["grid_clear", [2]], ["flush", []]]).forceFullRender).toBe(false);
   });
 
-  it("paints every cell background before drawing wide glyphs", () => {
+  it("batches compatible cell backgrounds before drawing wide glyphs", () => {
     const { operations, renderer } = recordingRenderer();
     const state = gridState([
       ["default_colors_set", [0xffffff, 0, 0xffffff, 0, 0]],
@@ -167,14 +167,14 @@ describe("canvas renderer helpers", () => {
 
     renderer.render(state);
 
-    const cellBackgroundIndices = operations.flatMap((operation, index) =>
-      operation.kind === "fillRect" && operation.width === 10.5 ? [index] : [],
+    const backgroundIndex = operations.findIndex(
+      (operation) => operation.kind === "fillRect" && operation.width === 30.5,
     );
     const wideGlyphIndex = operations.findIndex(
       (operation) => operation.kind === "fillText" && operation.text === "界",
     );
-    expect(cellBackgroundIndices).toHaveLength(3);
-    expect(Math.max(...cellBackgroundIndices)).toBeLessThan(wideGlyphIndex);
+    expect(backgroundIndex).toBeGreaterThanOrEqual(0);
+    expect(backgroundIndex).toBeLessThan(wideGlyphIndex);
   });
 
   it("swaps the cell colors for a block cursor with attr_id zero", () => {
@@ -308,12 +308,13 @@ describe("canvas renderer helpers", () => {
       animatedBackgroundCells: 4,
       animatedContentCells: 4,
       animatedGrids: 1,
-      authoritativeBackgroundCells: 33,
-      authoritativeContentCells: 33,
+      authoritativeBackgroundCells: 27,
+      authoritativeContentCells: 27,
+      backgroundFills: 10,
       fullRender: true,
-      glyphs: 7,
+      glyphs: 4,
       grids: 2,
-      highlightLookups: 74,
+      highlightLookups: 62,
     });
   });
 
@@ -341,9 +342,9 @@ describe("canvas renderer helpers", () => {
     renderer.render(state, [{ top: 1, bottom: 2, left: 2, right: 3 }]);
 
     const backgrounds = operations.filter(
-      (operation) => operation.kind === "fillRect" && operation.width === 10.5,
+      (operation) => operation.kind === "fillRect" && operation.width === 30.5,
     );
-    expect(backgrounds).toHaveLength(3);
+    expect(backgrounds).toHaveLength(1);
     expect(backgrounds.every((operation) => operation.kind === "fillRect" && operation.y === 20)).toBe(true);
     expect(operations.filter((operation) => operation.kind === "fillText").map((operation) =>
       operation.kind === "fillText" ? operation.text : "",
@@ -372,10 +373,10 @@ describe("canvas renderer helpers", () => {
     ]);
 
     const backgrounds = operations.flatMap((operation, index) =>
-      operation.kind === "fillRect" && operation.width === 10.5 ? [index] : [],
+      operation.kind === "fillRect" && operation.width === 40.5 ? [index] : [],
     );
     const glyphs = operations.flatMap((operation, index) => operation.kind === "fillText" ? [index] : []);
-    expect(backgrounds).toHaveLength(4);
+    expect(backgrounds).toHaveLength(1);
     expect(glyphs).toHaveLength(4);
     expect(Math.max(...backgrounds)).toBeLessThan(Math.min(...glyphs));
     expect(operations.filter((operation) => operation.kind === "fillText").map((operation) =>

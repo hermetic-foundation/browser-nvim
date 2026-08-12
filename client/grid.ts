@@ -230,6 +230,7 @@ const EMPTY_VIEWPORT_MARGINS: GridViewportMargins = Object.freeze({
 export class NvimGridState {
   private readonly mutableGrids = new Map<number, MutableGrid>();
   private readonly mutableHighlights = new Map<number, HighlightDefinition>();
+  private readonly resolvedHighlights = new Map<number, ResolvedHighlight>();
   private readonly mutablePlacements = new Map<number, GridPlacement>();
   private currentRevision = 0;
   private currentDefaultColors: DefaultColors | null = null;
@@ -328,6 +329,10 @@ export class NvimGridState {
   }
 
   public resolveHighlight(id: number): ResolvedHighlight {
+    const cached = this.resolvedHighlights.get(id);
+    if (cached !== undefined) {
+      return cached;
+    }
     const attributes = this.mutableHighlights.get(id)?.rgb ?? {};
     let foreground = attributes.foreground ?? this.currentDefaultColors?.foreground ?? null;
     let background = attributes.background ?? this.currentDefaultColors?.background ?? null;
@@ -335,7 +340,7 @@ export class NvimGridState {
       [foreground, background] = [background, foreground];
     }
 
-    return {
+    const resolved = {
       foreground,
       background,
       special: attributes.special ?? this.currentDefaultColors?.special ?? null,
@@ -351,6 +356,8 @@ export class NvimGridState {
       blend: attributes.blend ?? 0,
       url: attributes.url ?? null,
     };
+    this.resolvedHighlights.set(id, resolved);
+    return resolved;
   }
 
   public snapshot(): NvimUiSnapshot {
@@ -478,6 +485,7 @@ export class NvimGridState {
       ctermForeground: integer(parameters[3]),
       ctermBackground: integer(parameters[4]),
     };
+    this.resolvedHighlights.clear();
   }
 
   private applyHighlight(parameters: readonly unknown[]): void {
@@ -493,6 +501,7 @@ export class NvimGridState {
       rgb: parseHighlightAttributes(attributes),
       info,
     });
+    this.resolvedHighlights.delete(id);
   }
 
   private applyGridResize(parameters: readonly unknown[]): void {

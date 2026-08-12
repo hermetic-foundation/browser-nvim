@@ -46,6 +46,7 @@ export interface RendererFrameStats {
   readonly animatedGrids: number;
   readonly authoritativeBackgroundCells: number;
   readonly authoritativeContentCells: number;
+  readonly backgroundFills: number;
   readonly decorations: number;
   readonly fullRender: boolean;
   readonly glyphs: number;
@@ -62,6 +63,7 @@ function emptyRendererFrameStats(fullRender = false): MutableRendererFrameStats 
     animatedGrids: 0,
     authoritativeBackgroundCells: 0,
     authoritativeContentCells: 0,
+    backgroundFills: 0,
     decorations: 0,
     fullRender,
     glyphs: 0,
@@ -226,6 +228,79 @@ function normalizedDirtyRegions(
   return normalized;
 }
 
+function stationaryGridRegions(layout: ResolvedGridLayout): GridRenderRegion[] {
+  const top = layout.margins.top;
+  const bottom = layout.height - layout.margins.bottom;
+  const left = layout.margins.left;
+  const right = layout.width - layout.margins.right;
+  const regions: GridRenderRegion[] = [];
+  if (top > 0) {
+    regions.push({ top: 0, bottom: top, left: 0, right: layout.width });
+  }
+  if (bottom < layout.height) {
+    regions.push({ top: bottom, bottom: layout.height, left: 0, right: layout.width });
+  }
+  if (bottom > top && left > 0) {
+    regions.push({ top, bottom, left: 0, right: left });
+  }
+  if (bottom > top && right < layout.width) {
+    regions.push({ top, bottom, left: right, right: layout.width });
+  }
+  return regions;
+}
+
+function subtractRegion(
+  region: GridRenderRegion,
+  occluder: GridRenderRegion,
+): GridRenderRegion[] {
+  const top = Math.max(region.top, occluder.top);
+  const bottom = Math.min(region.bottom, occluder.bottom);
+  const left = Math.max(region.left, occluder.left);
+  const right = Math.min(region.right, occluder.right);
+  if (bottom <= top || right <= left) {
+    return [region];
+  }
+  const visible: GridRenderRegion[] = [];
+  if (region.top < top) {
+    visible.push({ ...region, bottom: top });
+  }
+  if (bottom < region.bottom) {
+    visible.push({ ...region, top: bottom });
+  }
+  if (region.left < left) {
+    visible.push({ top, bottom, left: region.left, right: left });
+  }
+  if (right < region.right) {
+    visible.push({ top, bottom, left: right, right: region.right });
+  }
+  return visible;
+}
+
+function visibleGridRegions(
+  layout: ResolvedGridLayout,
+  layoutIndex: number,
+  layouts: readonly ResolvedGridLayout[],
+  regions: readonly GridRenderRegion[],
+): GridRenderRegion[] {
+  let visible = [...regions];
+  for (let index = layoutIndex + 1; index < layouts.length && visible.length > 0; index += 1) {
+    const occludingLayout = layouts[index];
+    if (occludingLayout === undefined) {
+      continue;
+    }
+    // Only omit cells wholly covered by a later grid. Fractional float edges
+    // retain their underlying pixels so compositing cannot expose a seam.
+    const occluder = {
+      top: Math.ceil(occludingLayout.row - layout.row),
+      bottom: Math.floor(occludingLayout.row + occludingLayout.height - layout.row),
+      left: Math.ceil(occludingLayout.column - layout.column),
+      right: Math.floor(occludingLayout.column + occludingLayout.width - layout.column),
+    };
+    visible = visible.flatMap((region) => subtractRegion(region, occluder));
+  }
+  return visible;
+}
+
 export class CanvasGridRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
@@ -375,7 +450,11 @@ export class CanvasGridRenderer {
     }
 
     if (multigrid) {
-      for (const layout of layouts) {
+      for (let layoutIndex = 0; layoutIndex < layouts.length; layoutIndex += 1) {
+        const layout = layouts[layoutIndex];
+        if (layout === undefined) {
+          continue;
+        }
         const placedGrid = snapshot.grids.get(layout.grid);
         if (placedGrid === undefined) {
           continue;
@@ -383,12 +462,18 @@ export class CanvasGridRenderer {
         if (this.activeFrameStats !== null) {
           this.activeFrameStats.grids += 1;
         }
-        const region = { top: 0, bottom: placedGrid.height, left: 0, right: placedGrid.width };
+        const fullRegion = { top: 0, bottom: placedGrid.height, left: 0, right: placedGrid.width };
+        const animatedView = animatedViews.get(layout.grid);
+        const baseRegions = animatedView === undefined ? [fullRegion] : stationaryGridRegions(layout);
+        const regions = visibleGridRegions(layout, layoutIndex, layouts, baseRegions);
         context.save();
         context.translate(layout.column * this.cellWidth, layout.row * LINE_HEIGHT);
-        this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
-        this.drawGridRegionContents(context, state, placedGrid.rows, region, defaultForeground);
-        const animatedView = animatedViews.get(layout.grid);
+        for (const region of regions) {
+          this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
+        }
+        for (const region of regions) {
+          this.drawGridRegionContents(context, state, placedGrid.rows, region, defaultForeground);
+        }
         if (animatedView !== undefined) {
           if (this.activeFrameStats !== null) {
             this.activeFrameStats.animatedGrids += 1;
@@ -479,15 +564,16 @@ export class CanvasGridRenderer {
       if (row === undefined) {
         continue;
       }
-      for (let column = region.left; column < region.right; column += 1) {
-        const cell = row.cells[column];
-        if (cell !== undefined) {
-          if (this.activeFrameStats !== null) {
-            this.activeFrameStats.authoritativeBackgroundCells += 1;
-          }
-          this.drawCellBackground(context, state, cell, rowIndex, column, defaultBackground);
-        }
-      }
+      this.drawRowBackgrounds(
+        context,
+        state,
+        row,
+        rowIndex,
+        region.left,
+        region.right,
+        defaultBackground,
+        "authoritative",
+      );
     }
     context.restore();
   }
@@ -553,15 +639,16 @@ export class CanvasGridRenderer {
         continue;
       }
       const visualRow = top + index + fractionalPixels / LINE_HEIGHT;
-      for (let column = left; column < right; column += 1) {
-        const cell = row.cells[column];
-        if (cell !== undefined) {
-          if (this.activeFrameStats !== null) {
-            this.activeFrameStats.animatedBackgroundCells += 1;
-          }
-          this.drawCellBackground(context, state, cell, visualRow, column, defaultBackground);
-        }
-      }
+      this.drawRowBackgrounds(
+        context,
+        state,
+        row,
+        visualRow,
+        left,
+        right,
+        defaultBackground,
+        "animated",
+      );
     }
     for (let index = 0; index < view.rows.length; index += 1) {
       const row = view.rows[index];
@@ -582,22 +669,58 @@ export class CanvasGridRenderer {
     context.restore();
   }
 
-  private drawCellBackground(
+  private drawRowBackgrounds(
     context: CanvasRenderingContext2D,
     state: NvimGridState,
-    cell: GridCell,
-    row: number,
-    column: number,
+    rowSnapshot: GridRowSnapshot,
+    visualRow: number,
+    left: number,
+    right: number,
     defaultBackground: number,
+    kind: "animated" | "authoritative",
   ): void {
-    const highlight = this.resolveHighlight(state, cell.highlightId);
-    const rawBackground = highlight.background ?? defaultBackground;
-    const background = blendRgb(rawBackground, defaultBackground, highlight.blend);
-    const x = column * this.cellWidth;
-    const y = row * LINE_HEIGHT;
-
-    context.fillStyle = colorToCss(background, defaultBackground);
-    context.fillRect(x, y, this.cellWidth + 0.5, LINE_HEIGHT);
+    let runBackground: number | null = null;
+    let runStart = left;
+    const flush = (end: number): void => {
+      if (runBackground === null || end <= runStart) {
+        return;
+      }
+      context.fillStyle = colorToCss(runBackground, defaultBackground);
+      context.fillRect(
+        runStart * this.cellWidth,
+        visualRow * LINE_HEIGHT,
+        (end - runStart) * this.cellWidth + 0.5,
+        LINE_HEIGHT,
+      );
+      if (this.activeFrameStats !== null) {
+        this.activeFrameStats.backgroundFills += 1;
+      }
+    };
+    for (let column = left; column < right; column += 1) {
+      const cell = rowSnapshot.cells[column];
+      if (cell === undefined) {
+        flush(column);
+        runBackground = null;
+        runStart = column + 1;
+        continue;
+      }
+      if (this.activeFrameStats !== null) {
+        if (kind === "animated") {
+          this.activeFrameStats.animatedBackgroundCells += 1;
+        } else {
+          this.activeFrameStats.authoritativeBackgroundCells += 1;
+        }
+      }
+      const highlight = this.resolveHighlight(state, cell.highlightId);
+      const rawBackground = highlight.background ?? defaultBackground;
+      const background = blendRgb(rawBackground, defaultBackground, highlight.blend);
+      if (runBackground !== background) {
+        flush(column);
+        runBackground = background;
+        runStart = column;
+      }
+    }
+    flush(right);
   }
 
   private drawCellContent(

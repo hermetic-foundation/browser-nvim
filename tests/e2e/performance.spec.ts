@@ -52,6 +52,18 @@ test("profiles animation cadence and canvas work", async ({ page }, testInfo) =>
   expect(animated.length).toBeGreaterThanOrEqual(3);
   expect(animated.some((sample) => sample.render.animatedBackgroundCells > 0)).toBe(true);
   expect(animated.some((sample) => sample.render.highlightLookups > 0)).toBe(true);
+  expect(
+    animated.every((sample) => {
+      const paintedCells =
+        sample.render.authoritativeBackgroundCells + sample.render.animatedBackgroundCells;
+      return sample.render.backgroundFills * 10 < paintedCells;
+    }),
+  ).toBe(true);
+  expect(
+    Math.max(...animated.map((sample) => sample.render.authoritativeBackgroundCells)),
+  ).toBeLessThanOrEqual(
+    Math.max(...animated.map((sample) => sample.render.animatedBackgroundCells)) * 1.2,
+  );
   expect(snapshot?.summary.animationFrameIntervalMs.median ?? 0).toBeGreaterThan(0);
   expect(snapshot?.summary.renderMs.maximum ?? 0).toBeLessThan(1_000);
 

@@ -9,6 +9,7 @@ const render: RendererFrameStats = {
   animatedGrids: 1,
   authoritativeBackgroundCells: 100,
   authoritativeContentCells: 100,
+  backgroundFills: 12,
   decorations: 2,
   fullRender: true,
   glyphs: 90,

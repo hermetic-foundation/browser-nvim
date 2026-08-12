@@ -148,6 +148,35 @@ describe("NvimGridState", () => {
     });
   });
 
+  it("caches resolved highlights and invalidates only when color inputs change", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["default_colors_set", [0xffffff, 0x010203, 0xffffff, 0, 0]],
+      ["hl_attr_define", [7, { foreground: 0x112233 }, {}, []]],
+      ["flush", []],
+    ]);
+
+    const first = state.resolveHighlight(7);
+    expect(state.resolveHighlight(7)).toBe(first);
+
+    state.applyRedraw([
+      ["hl_attr_define", [7, { foreground: 0x445566 }, {}, []]],
+      ["flush", []],
+    ]);
+    const redefined = state.resolveHighlight(7);
+    expect(redefined).not.toBe(first);
+    expect(redefined.foreground).toBe(0x445566);
+    expect(state.resolveHighlight(7)).toBe(redefined);
+
+    state.applyRedraw([
+      ["default_colors_set", [0xffffff, 0x778899, 0xffffff, 0, 0]],
+      ["flush", []],
+    ]);
+    const recolored = state.resolveHighlight(7);
+    expect(recolored).not.toBe(redefined);
+    expect(recolored.background).toBe(0x778899);
+  });
+
   it("expands repeats, inherits highlights, and preserves wide-character continuation cells", () => {
     const state = new NvimGridState();
     state.applyRedraw([
