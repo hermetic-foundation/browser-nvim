@@ -6,6 +6,7 @@ import {
   isBrowserPasteShortcut,
   isCompositionKeydown,
   keyboardEventToNvimInput,
+  keyboardVerticalScrollDirection,
   pointerActionToNvim,
   pointerButtonToNvim,
   textToNvimInput,
@@ -107,6 +108,30 @@ describe("keyboardEventToNvimInput", () => {
     expect(isCompositionKeydown(keyEvent("a", { keyCode: 229 }))).toBe(true);
     expect(keyboardEventToNvimInput(keyEvent("a", { isComposing: true }))).toBeNull();
     expect(keyboardEventToNvimInput(keyEvent("a", { keyCode: 229 }))).toBeNull();
+  });
+});
+
+describe("keyboardVerticalScrollDirection", () => {
+  it.each([
+    ["j", {}, 1],
+    ["k", {}, -1],
+    ["ArrowDown", {}, 1],
+    ["ArrowUp", {}, -1],
+    ["PageDown", {}, 1],
+    ["PageUp", {}, -1],
+    ["e", { ctrlKey: true }, 1],
+    ["y", { ctrlKey: true }, -1],
+    ["d", { ctrlKey: true }, 1],
+    ["u", { ctrlKey: true }, -1],
+  ])("recognizes %s with vertical intent", (key, overrides, expected) => {
+    expect(keyboardVerticalScrollDirection(keyEvent(key, overrides))).toBe(expected);
+  });
+
+  it("does not infer momentum for unrelated, modified, or composing input", () => {
+    expect(keyboardVerticalScrollDirection(keyEvent("g"))).toBeNull();
+    expect(keyboardVerticalScrollDirection(keyEvent("j", { shiftKey: true }))).toBeNull();
+    expect(keyboardVerticalScrollDirection(keyEvent("j", { altKey: true }))).toBeNull();
+    expect(keyboardVerticalScrollDirection(keyEvent("j", { isComposing: true }))).toBeNull();
   });
 });
 

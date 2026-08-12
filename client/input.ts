@@ -14,6 +14,8 @@ export interface KeyboardEventLike extends ModifierEventLike {
   getModifierState?(key: string): boolean;
 }
 
+export type VerticalScrollDirection = -1 | 1;
+
 export interface BeforeInputEventLike {
   readonly data: string | null;
   readonly inputType: string;
@@ -108,6 +110,32 @@ export function keyboardEventToNvimInput(event: KeyboardEventLike): string | nul
 
   const key = event.key === "<" ? "LT" : event.key === " " ? "Space" : event.key;
   return formatKeyboardNotation(key, modifiers);
+}
+
+/** Recognize keys whose ordinary Neovim meaning is a vertical viewport motion. */
+export function keyboardVerticalScrollDirection(
+  event: KeyboardEventLike,
+): VerticalScrollDirection | null {
+  if (event.altKey || event.metaKey || event.shiftKey || isCompositionKeydown(event)) {
+    return null;
+  }
+  if (!event.ctrlKey) {
+    if (event.key === "j" || event.key === "ArrowDown" || event.key === "PageDown") {
+      return 1;
+    }
+    if (event.key === "k" || event.key === "ArrowUp" || event.key === "PageUp") {
+      return -1;
+    }
+    return null;
+  }
+  const key = event.key.toLowerCase();
+  if (key === "d" || key === "e" || key === "f") {
+    return 1;
+  }
+  if (key === "b" || key === "u" || key === "y") {
+    return -1;
+  }
+  return null;
 }
 
 /** Let the browser deliver its ordinary paste event for platform paste shortcuts. */
