@@ -56,7 +56,17 @@ const lineScrollAnimator = new LineScrollAnimator((timestamp) => {
     );
   }
   publishLineScrollDiagnostics();
-  scheduleRender();
+  if (timestamp === undefined) {
+    scheduleRender();
+  } else {
+    // The spring callback already runs inside requestAnimationFrame. Paint the
+    // new position in this display frame instead of adding a second-frame hop.
+    if (renderFrame !== null) {
+      cancelAnimationFrame(renderFrame);
+      renderFrame = null;
+    }
+    render();
+  }
 });
 const composition = new CompositionInput();
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
