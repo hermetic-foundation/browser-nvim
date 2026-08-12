@@ -14,6 +14,7 @@ import {
   wheelToNvim,
 } from "./input";
 import { CanvasGridRenderer, type GridDimensions } from "./renderer";
+import { FramePerformanceMonitor, type FramePerformanceSnapshot } from "./performance";
 
 function element<Type extends Element>(selector: string, constructor: { new (): Type }): Type {
   const value = document.querySelector(selector);
@@ -39,7 +40,14 @@ const gridState = new NvimGridState();
 const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
 const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
-const lineScrollAnimator = new LineScrollAnimator(() => {
+const performanceMonitor = new FramePerformanceMonitor(
+  new URLSearchParams(location.search).has("profile"),
+);
+renderer.setProfiling(performanceMonitor.enabled);
+const lineScrollAnimator = new LineScrollAnimator((timestamp) => {
+  if (timestamp !== undefined) {
+    performanceMonitor.recordAnimationFrame(timestamp);
+  }
   const cursor = gridState.cursor;
   if (cursor !== null) {
     cursorAnimator.shiftViewport(
@@ -153,6 +161,7 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
 
 function render(): void {
   renderFrame = null;
+  const renderStartedAt = performanceMonitor.start();
   const snapshot = renderer.render(gridState, null, lineScrollAnimator.views());
   const cursorPoint =
     snapshot.cursor === null
@@ -171,6 +180,7 @@ function render(): void {
   );
   publishSnapshot(snapshot);
   publishLineScrollDiagnostics();
+  performanceMonitor.recordRender(performanceMonitor.elapsed(renderStartedAt), renderer.frameStats);
 }
 
 function scheduleRender(): void {
@@ -430,9 +440,17 @@ async function start(): Promise<void> {
     onRedraw: (message) => {
       const commits = redrawBatcher.push(message.events);
       for (const events of commits) {
+        const redrawStartedAt = performanceMonitor.start();
         gridState.applyRedraw(events);
         const snapshot = gridState.snapshot();
+        const historyStartedAt = performanceMonitor.start();
         lineScrollAnimator.synchronize(snapshot, events, resolveGridLayouts(snapshot));
+        const historySyncMs = performanceMonitor.elapsed(historyStartedAt);
+        performanceMonitor.recordRedraw(
+          performanceMonitor.elapsed(redrawStartedAt),
+          historySyncMs,
+          events.length,
+        );
         publishLineScrollDiagnostics();
       }
       if (commits.length > 0) {
@@ -459,6 +477,21 @@ async function start(): Promise<void> {
 }
 
 void start().catch((error: unknown) => showFailure(error instanceof Error ? error.message : String(error)));
+
+type ProfilingWindow = Window & {
+  __browserNvimPerformance?: {
+    readonly reset: () => void;
+    readonly snapshot: () => FramePerformanceSnapshot;
+  };
+};
+
+if (performanceMonitor.enabled) {
+  (window as ProfilingWindow).__browserNvimPerformance = {
+    reset: () => performanceMonitor.reset(),
+    snapshot: () => performanceMonitor.snapshot(),
+  };
+  canvas.dataset.performanceProfiling = "enabled";
+}
 
 window.addEventListener("beforeunload", () => {
   resizeObserver.disconnect();

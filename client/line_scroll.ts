@@ -132,7 +132,7 @@ export class LineScrollAnimator {
   private lastResetGrids: readonly number[] = [];
 
   public constructor(
-    private readonly onFrame: () => void,
+    private readonly onFrame: (timestamp?: number) => void,
     driver: AnimationDriver = DEFAULT_DRIVER,
   ) {
     this.driver = driver;
@@ -327,7 +327,7 @@ export class LineScrollAnimator {
       this.lastFrameCount = this.frameCount;
       this.frameCount = 0;
     }
-    this.onFrame();
+    this.onFrame(timestamp);
     if (moving) {
       this.frameHandle = this.driver.requestFrame((nextTimestamp) => this.step(nextTimestamp));
     }

@@ -269,6 +269,7 @@ describe("canvas renderer helpers", () => {
       ["flush", []],
     ]);
     renderer.updateViewport(100, 60, 1);
+    renderer.setProfiling(true);
     operations.length = 0;
 
     renderer.render(
@@ -303,6 +304,17 @@ describe("canvas renderer helpers", () => {
       { text: "C", x: 20, y: 33 },
       { text: "D", x: 20, y: 53 },
     ]);
+    expect(renderer.frameStats).toMatchObject({
+      animatedBackgroundCells: 4,
+      animatedContentCells: 4,
+      animatedGrids: 1,
+      authoritativeBackgroundCells: 33,
+      authoritativeContentCells: 33,
+      fullRender: true,
+      glyphs: 7,
+      grids: 2,
+      highlightLookups: 74,
+    });
   });
 
   it("repaints only damaged primary-grid cells after the initial frame", () => {
