@@ -5,6 +5,8 @@ import type { RendererFrameStats } from "./renderer";
 
 const render: RendererFrameStats = {
   animatedBackgroundCells: 80,
+  animatedCacheBuilds: 1,
+  animatedCacheHits: 0,
   animatedContentCells: 80,
   animatedGrids: 1,
   authoritativeBackgroundCells: 100,

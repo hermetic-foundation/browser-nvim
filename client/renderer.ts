@@ -42,6 +42,8 @@ export interface RendererMetrics extends GridDimensions {
 
 export interface RendererFrameStats {
   readonly animatedBackgroundCells: number;
+  readonly animatedCacheBuilds: number;
+  readonly animatedCacheHits: number;
   readonly animatedContentCells: number;
   readonly animatedGrids: number;
   readonly authoritativeBackgroundCells: number;
@@ -59,6 +61,8 @@ type MutableRendererFrameStats = { -readonly [Key in keyof RendererFrameStats]: 
 function emptyRendererFrameStats(fullRender = false): MutableRendererFrameStats {
   return {
     animatedBackgroundCells: 0,
+    animatedCacheBuilds: 0,
+    animatedCacheHits: 0,
     animatedContentCells: 0,
     animatedGrids: 0,
     authoritativeBackgroundCells: 0,
@@ -301,6 +305,17 @@ function visibleGridRegions(
   return visible;
 }
 
+interface AnimatedRowAtlas {
+  readonly canvas: HTMLCanvasElement;
+  readonly context: CanvasRenderingContext2D;
+  readonly paletteRevision: number;
+  readonly left: number;
+  readonly right: number;
+  readonly capacity: number;
+  readonly slots: Array<GridRowSnapshot | null>;
+  readonly rowSlots: Map<GridRowSnapshot, number>;
+}
+
 export class CanvasGridRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
@@ -321,6 +336,7 @@ export class CanvasGridRenderer {
   private profiling = false;
   private activeFrameStats: MutableRendererFrameStats | null = null;
   private latestFrameStats: RendererFrameStats = emptyRendererFrameStats();
+  private readonly animatedRowAtlases = new Map<number, AnimatedRowAtlas>();
 
   public constructor(canvas: HTMLCanvasElement, cursorCanvas: HTMLCanvasElement | null = null) {
     const context = canvas.getContext("2d", { alpha: false });
@@ -373,6 +389,7 @@ export class CanvasGridRenderer {
       cellWidth !== this.cellWidth
     ) {
       this.hasRenderedGrid = false;
+      this.animatedRowAtlases.clear();
     }
     this.viewportWidth = viewportWidth;
     this.viewportHeight = viewportHeight;
@@ -388,6 +405,7 @@ export class CanvasGridRenderer {
       this.canvas.width = backingWidth;
       this.canvas.height = backingHeight;
       this.hasRenderedGrid = false;
+      this.animatedRowAtlases.clear();
     }
     if (
       this.cursorCanvas !== null &&
@@ -633,6 +651,54 @@ export class CanvasGridRenderer {
       (bottom - top) * LINE_HEIGHT,
     );
     context.clip();
+    const atlas = this.animatedRowAtlas(state, layout.grid, view.rows.length, left, right);
+    if (atlas !== null) {
+      const visibleRows = new Set(view.rows.filter((row) => row !== null));
+      let cacheAvailable = true;
+      const slots: Array<number | null> = [];
+      for (const row of view.rows) {
+        if (row === null) {
+          slots.push(null);
+          continue;
+        }
+        const slot = this.cacheAnimatedRow(
+          state,
+          atlas,
+          row,
+          visibleRows,
+          defaultForeground,
+          defaultBackground,
+        );
+        if (slot === null) {
+          cacheAvailable = false;
+          break;
+        }
+        slots.push(slot);
+      }
+      if (cacheAvailable) {
+        for (let index = 0; index < slots.length; index += 1) {
+          const slot = slots[index];
+          if (slot === null || slot === undefined) {
+            continue;
+          }
+          const sourceTop = Math.round(slot * LINE_HEIGHT * this.pixelRatio);
+          const sourceBottom = Math.round((slot + 1) * LINE_HEIGHT * this.pixelRatio);
+          context.drawImage(
+            atlas.canvas,
+            0,
+            sourceTop,
+            atlas.canvas.width,
+            sourceBottom - sourceTop,
+            left * this.cellWidth,
+            top * LINE_HEIGHT + index * LINE_HEIGHT + fractionalPixels,
+            (right - left) * this.cellWidth,
+            LINE_HEIGHT,
+          );
+        }
+        context.restore();
+        return;
+      }
+    }
     for (let index = 0; index < view.rows.length; index += 1) {
       const row = view.rows[index];
       if (row === null || row === undefined) {
@@ -667,6 +733,122 @@ export class CanvasGridRenderer {
       }
     }
     context.restore();
+  }
+
+  private animatedRowAtlas(
+    state: NvimGridState,
+    grid: number,
+    capacity: number,
+    left: number,
+    right: number,
+  ): AnimatedRowAtlas | null {
+    const ownerDocument = this.canvas.ownerDocument;
+    if (ownerDocument === null || ownerDocument === undefined) {
+      return null;
+    }
+    const prior = this.animatedRowAtlases.get(grid);
+    if (
+      prior !== undefined &&
+      prior.paletteRevision === state.paletteRevision &&
+      prior.left === left &&
+      prior.right === right &&
+      prior.capacity === capacity
+    ) {
+      return prior;
+    }
+
+    const canvas = prior?.canvas ?? ownerDocument.createElement("canvas");
+    const width = Math.max(1, Math.ceil((right - left) * this.cellWidth * this.pixelRatio));
+    const height = Math.max(1, Math.ceil(capacity * LINE_HEIGHT * this.pixelRatio));
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { alpha: false });
+    if (context === null) {
+      this.animatedRowAtlases.delete(grid);
+      return null;
+    }
+    context.setTransform(
+      this.pixelRatio,
+      0,
+      0,
+      this.pixelRatio,
+      -left * this.cellWidth * this.pixelRatio,
+      0,
+    );
+    context.textBaseline = "top";
+    const atlas = {
+      canvas,
+      context,
+      paletteRevision: state.paletteRevision,
+      left,
+      right,
+      capacity,
+      slots: Array.from({ length: capacity }, () => null),
+      rowSlots: new Map<GridRowSnapshot, number>(),
+    };
+    this.animatedRowAtlases.set(grid, atlas);
+    return atlas;
+  }
+
+  private cacheAnimatedRow(
+    state: NvimGridState,
+    atlas: AnimatedRowAtlas,
+    row: GridRowSnapshot,
+    visibleRows: ReadonlySet<GridRowSnapshot>,
+    defaultForeground: number,
+    defaultBackground: number,
+  ): number | null {
+    const priorSlot = atlas.rowSlots.get(row);
+    if (priorSlot !== undefined) {
+      if (this.activeFrameStats !== null) {
+        this.activeFrameStats.animatedCacheHits += 1;
+      }
+      return priorSlot;
+    }
+    const slot = atlas.slots.findIndex(
+      (cachedRow) => cachedRow === null || !visibleRows.has(cachedRow),
+    );
+    if (slot < 0) {
+      return null;
+    }
+    const evicted = atlas.slots[slot];
+    if (evicted !== null && evicted !== undefined) {
+      atlas.rowSlots.delete(evicted);
+    }
+    atlas.slots[slot] = row;
+    atlas.rowSlots.set(row, slot);
+
+    const context = atlas.context;
+    context.fillStyle = colorToCss(defaultBackground, FALLBACK_BACKGROUND);
+    context.fillRect(
+      atlas.left * this.cellWidth,
+      slot * LINE_HEIGHT,
+      (atlas.right - atlas.left) * this.cellWidth,
+      LINE_HEIGHT,
+    );
+    this.drawRowBackgrounds(
+      context,
+      state,
+      row,
+      slot,
+      atlas.left,
+      atlas.right,
+      defaultBackground,
+      "animated",
+    );
+    for (let column = atlas.left; column < atlas.right; column += 1) {
+      const cell = row.cells[column];
+      if (cell !== undefined) {
+        if (this.activeFrameStats !== null) {
+          this.activeFrameStats.animatedContentCells += 1;
+        }
+        this.drawCellContent(context, state, cell, slot, column, defaultForeground);
+      }
+    }
+    if (this.activeFrameStats !== null) {
+      this.activeFrameStats.animatedCacheBuilds += 1;
+    }
+    return slot;
   }
 
   private drawRowBackgrounds(

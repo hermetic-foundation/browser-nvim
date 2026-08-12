@@ -306,6 +306,8 @@ describe("canvas renderer helpers", () => {
     ]);
     expect(renderer.frameStats).toMatchObject({
       animatedBackgroundCells: 4,
+      animatedCacheBuilds: 0,
+      animatedCacheHits: 0,
       animatedContentCells: 4,
       animatedGrids: 1,
       authoritativeBackgroundCells: 27,
