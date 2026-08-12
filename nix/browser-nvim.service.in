@@ -1,0 +1,17 @@
+[Unit]
+Description=Browser Neovim service
+Documentation=https://github.com/hermetic-foundation/browser-nvim
+After=graphical-session-pre.target
+
+[Service]
+Type=simple
+Environment=BROWSER_NVIM_HOST=127.0.0.1
+Environment=BROWSER_NVIM_PORT=0
+Environment=BROWSER_NVIM_RUNTIME_DIR=%t/browser-nvim
+ExecStart=@browser_nvim@/bin/browser-nvim
+Restart=on-failure
+RestartSec=1s
+UMask=0077
+
+[Install]
+WantedBy=default.target

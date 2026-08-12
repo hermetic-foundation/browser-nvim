@@ -20,6 +20,7 @@
   },
   "include": [
     "client/**/*.ts",
+    "launcher/**/*.ts",
     "server/**/*.ts",
     "shared/**/*.ts",
     "tests/**/*.ts",
@@ -29,4 +30,3 @@
     "vitest.config.ts"
   ]
 }
-

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Browser Neovim
+Comment=Open Neovim in the default web browser
+Exec=browser-nvim-launch
+TryExec=browser-nvim-launch
+Icon=nvim
+Terminal=false
+Categories=Development;TextEditor;
+Keywords=Text;Editor;Neovim;Vim;
+StartupNotify=true

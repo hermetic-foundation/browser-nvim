@@ -93,6 +93,84 @@ The server accepts these optional environment variables:
 | `BROWSER_NVIM_ARGS_JSON` | CLI arguments | JSON array replacing Neovim CLI arguments |
 | `BROWSER_NVIM_STATIC_DIR` | `dist/client` | Built browser assets; set by the Nix app wrapper |
 | `BROWSER_NVIM_ENABLE_TEST_API` | disabled | Enables test-only buffer/session diagnostics |
+| `BROWSER_NVIM_MAX_SESSIONS` | `4` | Maximum simultaneous embedded Neovim sessions, from 1 to 32 |
+| `BROWSER_NVIM_RUNTIME_DIR` | unset | Enables private desktop discovery; requires loopback host and port `0` |
+
+## Desktop launcher
+
+Install the flake package, refresh the user service catalog, and launch an
+editor window:
+
+```sh
+nix profile install .
+systemctl --user daemon-reload
+browser-nvim-launch
+```
+
+The package installs `browser-nvim-launch`, an XDG desktop entry named
+**Browser Neovim**, and `browser-nvim.service`. The launcher asks the systemd
+user manager to start or reuse the service, waits for its private endpoint, and
+opens a new authenticated URL with `xdg-open`. Each opened browser window owns
+its own embedded Neovim process; the loopback server remains available for
+later windows until it is stopped:
+
+```sh
+systemctl --user status browser-nvim.service
+systemctl --user stop browser-nvim.service
+```
+
+`nix run .#launch` exposes the same launcher when the user service is already
+installed. Startup failures are written to stderr and sent through
+`notify-send` when available.
+
+### NixOS module
+
+The flake exports `nixosModules.default`. Enabling it installs the desktop app
+and declares an on-demand systemd user service; it does not run Neovim as a
+system daemon or start the service at boot.
+
+```nix
+{
+  inputs.browser-nvim.url = "github:hermetic-foundation/browser-nvim";
+
+  outputs = { nixpkgs, browser-nvim, ... }: {
+    nixosConfigurations.workstation = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        browser-nvim.nixosModules.default
+        {
+          services.browser-nvim = {
+            enable = true;
+            neovim = "/run/current-system/sw/bin/nvim";
+            arguments = [ ]; # Load the normal user configuration.
+            workingDirectory = "%h";
+            maxSessions = 4;
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+The remaining `openCommand` option defaults to `xdg-open`. After applying the
+configuration, log into a new graphical session so it receives the declarative
+session environment, then choose Browser Neovim or run `browser-nvim-launch`.
+
+### Desktop discovery and authentication
+
+Desktop mode binds `127.0.0.1:0`, allowing the kernel to choose an unused port.
+The service creates `$XDG_RUNTIME_DIR/browser-nvim` with mode `0700`, holds an
+exclusive process lock, and atomically publishes a mode-`0600` `endpoint.json`.
+The launcher rejects malformed, oversized, wrong-owner, stale-process, or
+unhealthy endpoint state before opening anything.
+
+The launch URL carries a random 256-bit token only in its fragment. The client
+immediately removes that fragment from browser history, keeps the token in
+session storage, and authenticates the WebSocket through a subprotocol header.
+The health probe additionally requires a per-startup nonce. Same-origin checks,
+the private runtime directory, an ephemeral loopback listener, and the session
+limit remain enforced independently.
 
 ## Develop and verify
 
@@ -166,7 +244,8 @@ commands through Neovim. If exposing the service beyond one trusted machine,
 put it behind authentication and TLS and isolate the server process. Keep
 `BROWSER_NVIM_ENABLE_TEST_API` disabled outside automated tests because that
 endpoint exposes live buffer contents. WebSocket upgrades enforce same-origin
-browser requests, but the application does not provide user authentication.
+browser requests. Desktop service mode adds a private local capability token;
+manually exposed network deployments still require independent authentication.
 
 ## License
 
