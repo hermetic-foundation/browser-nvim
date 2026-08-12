@@ -50,6 +50,7 @@ class FakeWebSocket extends EventTarget implements WebSocketLike {
 
 interface Harness {
   readonly connection: NvimConnection;
+  readonly protocols: readonly string[] | undefined;
   readonly socket: FakeWebSocket;
   readonly url: string;
 }
@@ -62,8 +63,10 @@ function harness(
 ): Harness {
   const socket = new FakeWebSocket();
   let url = "";
-  const factory: WebSocketFactory = (nextUrl) => {
+  let protocols: readonly string[] | undefined;
+  const factory: WebSocketFactory = (nextUrl, nextProtocols) => {
     url = nextUrl;
+    protocols = nextProtocols;
     return socket;
   };
   const connection = new NvimConnection({
@@ -71,7 +74,16 @@ function harness(
     ...handlers,
     webSocketFactory: factory,
   });
-  return { connection, socket, get url() { return url; } };
+  return {
+    connection,
+    get protocols() {
+      return protocols;
+    },
+    socket,
+    get url() {
+      return url;
+    },
+  };
 }
 
 function sendStarting(socket: FakeWebSocket): void {
@@ -104,6 +116,12 @@ describe("NvimConnection", () => {
     expect(socket.sent.map((item) => JSON.parse(item))).toEqual([
       { type: "attach", columns: 80, rows: 24 },
     ]);
+  });
+
+  it("authenticates a desktop connection through WebSocket subprotocols", () => {
+    const token = "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678";
+    const { protocols } = harness({ columns: 80, rows: 24, token });
+    expect(protocols).toEqual(["browser-nvim", `browser-nvim.auth.${token}`]);
   });
 
   it("dispatches valid server messages synchronously in wire order", () => {

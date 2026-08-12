@@ -1,5 +1,6 @@
 import "./style.css";
 
+import { consumeLaunchToken } from "./auth";
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorAnimator } from "./cursor";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
@@ -36,6 +37,7 @@ const modeLabel = element("#mode-label", HTMLElement);
 const sizeLabel = element("#size-label", HTMLElement);
 const overlay = element("#connection-overlay", HTMLElement);
 const overlayMessage = element("#overlay-message", HTMLElement);
+const launchToken = consumeLaunchToken(location, history, sessionStorage);
 
 const gridState = new NvimGridState();
 const redrawBatcher = new FlushedRedrawBatcher();
@@ -463,6 +465,7 @@ async function start(): Promise<void> {
   connection = connectNvim({
     columns: initialSize.columns,
     rows: initialSize.rows,
+    ...(launchToken === undefined ? {} : { token: launchToken }),
     onStarting: () => setStatus("starting", "Attaching to Neovim"),
     onReady: (message) => {
       setStatus("ready", `Neovim ${String(message.version.major)}.${String(message.version.minor)}.${String(message.version.patch)}`);

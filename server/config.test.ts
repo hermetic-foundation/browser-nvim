@@ -12,6 +12,7 @@ describe("readServerConfig", () => {
       nvimExecutable: "nvim",
       nvimArguments: ["notes.md"],
       enableTestApi: false,
+      maxSessions: 4,
     });
   });
 
@@ -20,8 +21,29 @@ describe("readServerConfig", () => {
     expect(config.nvimArguments).toEqual(["--clean", "-n"]);
   });
 
-  it.each(["0", "65536", "1.5", "invalid"])("rejects invalid port %s", (port) => {
+  it("accepts private ephemeral service discovery", () => {
+    const config = readServerConfig({
+      BROWSER_NVIM_HOST: "127.0.0.1",
+      BROWSER_NVIM_PORT: "0",
+      BROWSER_NVIM_RUNTIME_DIR: "/run/user/1000/browser-nvim",
+      BROWSER_NVIM_MAX_SESSIONS: "8",
+    });
+    expect(config).toMatchObject({ port: 0, maxSessions: 8 });
+  });
+
+  it.each(["65536", "1.5", "invalid"])("rejects invalid port %s", (port) => {
     expect(() => readServerConfig({ BROWSER_NVIM_PORT: port })).toThrow(/BROWSER_NVIM_PORT/);
+  });
+
+  it("rejects undiscoverable or non-loopback runtime service configuration", () => {
+    expect(() => readServerConfig({ BROWSER_NVIM_PORT: "0" })).toThrow(/RUNTIME_DIR/);
+    expect(() =>
+      readServerConfig({
+        BROWSER_NVIM_HOST: "0.0.0.0",
+        BROWSER_NVIM_PORT: "0",
+        BROWSER_NVIM_RUNTIME_DIR: "/tmp/browser-nvim",
+      }),
+    ).toThrow(/HOST=127\.0\.0\.1/);
   });
 });
 
@@ -36,4 +58,3 @@ describe("isAllowedWebSocketOrigin", () => {
     expect(isAllowedWebSocketOrigin("127.0.0.1:4173", "not a url")).toBe(false);
   });
 });
-

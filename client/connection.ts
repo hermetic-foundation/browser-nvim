@@ -18,6 +18,7 @@ import {
   type ServerMessage,
   type StartingMessage,
 } from "../shared/protocol";
+import { nvimWebSocketProtocols } from "./auth";
 
 const SOCKET_OPEN = 1;
 const SOCKET_CLOSED = 3;
@@ -32,7 +33,7 @@ export interface WebSocketLike {
   send(data: string): void;
 }
 
-export type WebSocketFactory = (url: string) => WebSocketLike;
+export type WebSocketFactory = (url: string, protocols?: readonly string[]) => WebSocketLike;
 
 export type NvimConnectionState = "connecting" | "attaching" | "ready" | "closing" | "closed";
 
@@ -51,6 +52,7 @@ export interface NvimConnectionOptions extends NvimConnectionHandlers {
   readonly baseUrl?: string | URL;
   readonly columns: number;
   readonly rows: number;
+  readonly token?: string;
   readonly webSocketFactory?: WebSocketFactory;
 }
 
@@ -169,8 +171,8 @@ export function nvimWebSocketUrl(baseUrl: string | URL = browserPageUrl()): stri
   return url.href;
 }
 
-function defaultWebSocketFactory(url: string): WebSocketLike {
-  return new WebSocket(url);
+function defaultWebSocketFactory(url: string, protocols?: readonly string[]): WebSocketLike {
+  return protocols === undefined ? new WebSocket(url) : new WebSocket(url, [...protocols]);
 }
 
 export class NvimConnection {
@@ -191,7 +193,7 @@ export class NvimConnection {
     this.initialColumns = options.columns;
     this.initialRows = options.rows;
     const factory = options.webSocketFactory ?? defaultWebSocketFactory;
-    this.socket = factory(nvimWebSocketUrl(options.baseUrl));
+    this.socket = factory(nvimWebSocketUrl(options.baseUrl), nvimWebSocketProtocols(options.token));
 
     this.socket.addEventListener("open", this.handleOpen);
     this.socket.addEventListener("message", this.handleMessage);
