@@ -67,6 +67,8 @@ let renderFrame: number | null = null;
 let resizeFrame: number | null = null;
 let activePointer: { readonly id: number; readonly button: "left" | "middle" | "right" } | null = null;
 let lastVisualBell = 0;
+let lastPublishedRevision = -1;
+let lastInputTransform = "";
 
 function publishLineScrollDiagnostics(): void {
   const diagnostics = lineScrollAnimator.diagnostics();
@@ -136,10 +138,19 @@ function positionInput(snapshot: NvimUiSnapshot): void {
   if (point === null) {
     return;
   }
-  input.style.transform = `translate(${String(point.column * metrics.cellWidth)}px, ${String(point.row * metrics.lineHeight)}px)`;
+  const transform = `translate(${String(point.column * metrics.cellWidth)}px, ${String(point.row * metrics.lineHeight)}px)`;
+  if (transform !== lastInputTransform) {
+    input.style.transform = transform;
+    lastInputTransform = transform;
+  }
 }
 
 function publishSnapshot(snapshot: NvimUiSnapshot): void {
+  positionInput(snapshot);
+  if (snapshot.revision === lastPublishedRevision) {
+    return;
+  }
+  lastPublishedRevision = snapshot.revision;
   mirror.textContent =
     snapshot.placements.size === 0 ? snapshot.primaryText : composedGridText(snapshot);
   const modeName = snapshot.mode.current?.name ?? snapshot.mode.name ?? "normal";
@@ -149,7 +160,6 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
     sizeLabel.textContent = `${String(grid.width)} × ${String(grid.height)}`;
   }
   canvas.dataset.mouse = snapshot.mouseEnabled ? "enabled" : "disabled";
-  positionInput(snapshot);
 
   if (snapshot.visualBellCount > lastVisualBell) {
     frame.classList.remove("visual-bell");
@@ -179,7 +189,6 @@ function render(): void {
     cursorPoint,
   );
   publishSnapshot(snapshot);
-  publishLineScrollDiagnostics();
   performanceMonitor.recordRender(performanceMonitor.elapsed(renderStartedAt), renderer.frameStats);
 }
 
