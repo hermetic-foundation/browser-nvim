@@ -58,7 +58,7 @@ describe("RenderedLineRing", () => {
     expect(labels(ring.visibleRows(0))).toEqual(["C", "D", "E", null]);
   });
 
-  it("rebases when a delta exceeds retained lag or the viewport height changes", () => {
+  it("rebases excessive deltas but preserves history across viewport geometry changes", () => {
     const ring = new RenderedLineRing(3, 2);
     ring.reset(rows("A", "B", "C"));
 
@@ -66,9 +66,11 @@ describe("RenderedLineRing", () => {
     expect(labels(ring.visibleRows(0))).toEqual(["X", "Y", "Z", null]);
     expect(ring.row(-1)).toBeNull();
 
-    expect(ring.sync(rows("L", "M"), 1)).toEqual({ reset: true, retainedDelta: 0 });
+    expect(ring.sync(rows("L", "M"), 1, 3)).toEqual({ reset: false, retainedDelta: 1 });
     expect(ring.viewportHeight).toBe(2);
-    expect(ring.capacity).toBe(6);
+    expect(ring.maximumLag).toBe(3);
+    expect(ring.capacity).toBe(8);
     expect(labels(ring.visibleRows(0))).toEqual(["L", "M", null]);
+    expect(ring.row(-1)?.cells[0]?.text).toBe("X");
   });
 });

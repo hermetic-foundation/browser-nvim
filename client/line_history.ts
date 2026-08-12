@@ -32,10 +32,11 @@ export class RenderedLineRing {
   private slots: Array<StoredRow | null>;
   private baseIndex = 0;
   private initialized = false;
+  private lag: number;
 
   public constructor(
     private height: number,
-    public readonly maximumLag: number,
+    maximumLag: number,
   ) {
     if (!Number.isSafeInteger(height) || height <= 0) {
       throw new Error("Rendered-line history height must be a positive integer");
@@ -43,6 +44,7 @@ export class RenderedLineRing {
     if (!Number.isSafeInteger(maximumLag) || maximumLag < 1) {
       throw new Error("Rendered-line history lag must be a positive integer");
     }
+    this.lag = maximumLag;
     this.slots = Array.from({ length: this.capacity }, () => null);
   }
 
@@ -51,7 +53,11 @@ export class RenderedLineRing {
   }
 
   public get capacity(): number {
-    return this.height + this.maximumLag * 2;
+    return this.height + this.lag * 2;
+  }
+
+  public get maximumLag(): number {
+    return this.lag;
   }
 
   public reset(rows: readonly GridRowSnapshot[]): void {
@@ -66,21 +72,33 @@ export class RenderedLineRing {
   }
 
   /** Synchronizes newest rows and retains as much prior history as the bounded ring can address. */
-  public sync(rows: readonly GridRowSnapshot[], scrollDelta: number): LineHistorySyncResult {
+  public sync(
+    rows: readonly GridRowSnapshot[],
+    scrollDelta: number,
+    maximumLag = this.lag,
+  ): LineHistorySyncResult {
     if (!Number.isSafeInteger(scrollDelta)) {
       throw new Error("Rendered-line scroll delta must be an integer");
     }
-    if (!this.initialized || rows.length !== this.height) {
+    if (!Number.isSafeInteger(maximumLag) || maximumLag < 1) {
+      throw new Error("Rendered-line history lag must be a positive integer");
+    }
+    if (!this.initialized) {
+      this.lag = maximumLag;
       this.reset(rows);
       return { reset: true, retainedDelta: 0 };
     }
 
-    const retainedDelta = Math.max(-this.maximumLag, Math.min(this.maximumLag, scrollDelta));
+    const retainedDelta = Math.max(-maximumLag, Math.min(maximumLag, scrollDelta));
     if (retainedDelta !== scrollDelta) {
+      this.lag = maximumLag;
       this.reset(rows);
       return { reset: true, retainedDelta: 0 };
     }
     this.baseIndex += scrollDelta;
+    if (rows.length !== this.height || maximumLag !== this.lag) {
+      this.resizeStorage(rows.length, maximumLag);
+    }
     this.storeCurrentRows(rows);
     return { reset: false, retainedDelta };
   }
@@ -111,6 +129,27 @@ export class RenderedLineRing {
         absoluteIndex,
         row: copyRow(row),
       };
+    }
+  }
+
+  private resizeStorage(height: number, maximumLag: number): void {
+    if (height <= 0) {
+      throw new Error("Rendered-line history cannot resize to an empty viewport");
+    }
+    const prior = this.slots;
+    this.height = height;
+    this.lag = maximumLag;
+    this.slots = Array.from({ length: this.capacity }, () => null);
+    const minimum = this.baseIndex - this.lag;
+    const maximum = this.baseIndex + this.height + this.lag;
+    for (const stored of prior) {
+      if (
+        stored !== null &&
+        stored.absoluteIndex >= minimum &&
+        stored.absoluteIndex < maximum
+      ) {
+        this.slots[modulo(stored.absoluteIndex, this.capacity)] = stored;
+      }
     }
   }
 }

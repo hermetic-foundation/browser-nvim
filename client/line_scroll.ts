@@ -7,7 +7,8 @@ export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
 
 const SETTLE_POSITION_EPSILON = 0.01;
 const SETTLE_VELOCITY_EPSILON = 0.1;
-const MAX_FRAME_DELTA_SECONDS = 0.1;
+const MINIMUM_MAX_FRAME_DELTA_SECONDS = 1 / 30;
+const MAXIMUM_MAX_FRAME_DELTA_SECONDS = 0.1;
 const MINIMUM_MAXIMUM_LAG_ROWS = 4;
 const MAXIMUM_MAXIMUM_LAG_ROWS = 32;
 
@@ -50,6 +51,15 @@ function maximumLagForHeight(height: number): number {
   return Math.max(
     MINIMUM_MAXIMUM_LAG_ROWS,
     Math.min(MAXIMUM_MAXIMUM_LAG_ROWS, Math.ceil(height / 2)),
+  );
+}
+
+/** Keeps large catch-up jumps visible without making small motions linger on slow canvases. */
+function maximumFrameDeltaForDistance(distance: number): number {
+  const largeMotionRatio = Math.max(0, Math.min(1, (distance - 1) / 3));
+  return (
+    MAXIMUM_MAX_FRAME_DELTA_SECONDS -
+    largeMotionRatio * (MAXIMUM_MAX_FRAME_DELTA_SECONDS - MINIMUM_MAX_FRAME_DELTA_SECONDS)
   );
 }
 
@@ -155,25 +165,21 @@ export class LineScrollAnimator {
       live.add(layout.grid);
       const maximumLag = maximumLagForHeight(rows.length);
       let state = this.states.get(layout.grid);
-      if (
-        state === undefined ||
-        state.history.viewportHeight !== rows.length ||
-        state.history.maximumLag !== maximumLag
-      ) {
+      if (state === undefined) {
         const history = new RenderedLineRing(rows.length, maximumLag);
         history.reset(rows);
         state = { grid: layout.grid, history, position: 0, velocity: 0 };
         this.states.set(layout.grid, state);
       } else {
         const delta = deltas.get(layout.grid) ?? 0;
-        const result = state.history.sync(rows, delta);
+        const result = state.history.sync(rows, delta, maximumLag);
         if (result.reset || this.reducedMotion) {
           if (result.reset) {
             resetGrids.push(layout.grid);
           }
           state.position = 0;
           state.velocity = 0;
-        } else if (delta !== 0) {
+        } else {
           state.position = Math.max(
             -state.history.maximumLag,
             Math.min(state.history.maximumLag, state.position - result.retainedDelta),
@@ -293,14 +299,12 @@ export class LineScrollAnimator {
 
   private step(timestamp: number): void {
     this.frameHandle = null;
-    const deltaSeconds = Math.min(
-      MAX_FRAME_DELTA_SECONDS,
-      Math.max(0, (timestamp - this.lastTimestamp) / 1_000),
-    );
+    const elapsedSeconds = Math.max(0, (timestamp - this.lastTimestamp) / 1_000);
     this.lastTimestamp = timestamp;
     this.frameCount += 1;
     for (const state of this.states.values()) {
       const distance = Math.abs(state.position);
+      const deltaSeconds = Math.min(elapsedSeconds, maximumFrameDeltaForDistance(distance));
       const catchUpFactor = Math.min(2.5, 1 + distance / 4);
       const next = advanceCriticalSpring(
         state,

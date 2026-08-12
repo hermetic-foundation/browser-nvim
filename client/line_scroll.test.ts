@@ -103,6 +103,34 @@ describe("multigrid line scrolling", () => {
     expect(frames).toBe(1);
   });
 
+  it("limits a late callback to one perceptible spring step", () => {
+    const driver = new FakeAnimationDriver();
+    const animator = new LineScrollAnimator(() => undefined, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 3], [2, 1, 3]],
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false], [2, 2, 0, [["C"]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 3]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+    const events = [
+      ["grid_line", [2, 0, 0, [["B"]], false], [2, 1, 0, [["C"]], false], [2, 2, 0, [["D"]], false]],
+      ["win_viewport", [2, 1000, 1, 4, 2, 0, 10, 1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(events);
+    animator.synchronize(state.snapshot(), events, resolveGridLayouts(state.snapshot()));
+
+    driver.advance(100);
+
+    const position = animator.views().get(2)?.position;
+    expect(position).toBeDefined();
+    expect(position).toBeLessThan(-0.25);
+    expect(position).toBeGreaterThan(-0.75);
+    expect(animator.diagnostics().frameCount).toBe(1);
+  });
+
   it("snaps all retained motion for reduced-motion users", () => {
     const driver = new FakeAnimationDriver();
     let frames = 0;
