@@ -23,6 +23,21 @@ function copyRow(row: GridRowSnapshot): GridRowSnapshot {
   return { cells: [...row.cells], wrap: row.wrap };
 }
 
+function rowsEqual(left: GridRowSnapshot, right: GridRowSnapshot): boolean {
+  if (left.wrap !== right.wrap || left.cells.length !== right.cells.length) {
+    return false;
+  }
+  return left.cells.every((cell, index) => {
+    const other = right.cells[index];
+    return (
+      other !== undefined &&
+      cell.text === other.text &&
+      cell.highlightId === other.highlightId &&
+      cell.continuation === other.continuation
+    );
+  });
+}
+
 /**
  * Bounded per-window row history. Slots are keyed by absolute viewport-line identity so rotating
  * the logical origin never copies retained rows. Current rows overwrite matching historical rows
@@ -125,9 +140,14 @@ export class RenderedLineRing {
         continue;
       }
       const absoluteIndex = this.baseIndex + index;
+      const slotIndex = modulo(absoluteIndex, this.capacity);
+      const prior = this.slots[slotIndex];
       this.slots[modulo(absoluteIndex, this.capacity)] = {
         absoluteIndex,
-        row: copyRow(row),
+        row:
+          prior?.absoluteIndex === absoluteIndex && rowsEqual(prior.row, row)
+            ? prior.row
+            : copyRow(row),
       };
     }
   }

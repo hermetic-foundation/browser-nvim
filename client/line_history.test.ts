@@ -47,6 +47,32 @@ describe("RenderedLineRing", () => {
     expect(ring.row(-1)?.cells[0]?.text).toBe("A");
   });
 
+  it("retains immutable row identities when a redraw leaves their pixels unchanged", () => {
+    const ring = new RenderedLineRing(3, 3);
+    ring.reset(rows("A", "B", "C"));
+    const retained = ring.row(1);
+
+    ring.sync(rows("A", "B", "C"), 0);
+
+    expect(ring.row(1)).toBe(retained);
+  });
+
+  it("replaces a row identity when a redraw changes only its highlight", () => {
+    const ring = new RenderedLineRing(1, 2);
+    ring.reset(rows("A"));
+    const prior = ring.row(0);
+    const changed = rows("A");
+    changed[0] = {
+      cells: [{ text: "A", highlightId: 42, continuation: false }],
+      wrap: false,
+    };
+
+    ring.sync(changed, 0);
+
+    expect(ring.row(0)).not.toBe(prior);
+    expect(ring.row(0)?.cells[0]?.highlightId).toBe(42);
+  });
+
   it("preserves multiple sync points while input outruns the animation", () => {
     const ring = new RenderedLineRing(3, 4);
     ring.reset(rows("A", "B", "C"));
