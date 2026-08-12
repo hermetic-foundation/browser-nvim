@@ -852,6 +852,52 @@ test("tiles every interrupted mouse-wheel frame", async ({ page }) => {
   expect(Math.max(...upFrames.map((frame) => frame.targetTranslationY))).toBeGreaterThan(60);
 });
 
+test("keeps fractional frames tiled across a Ctrl-E Ctrl-Y reversal", async ({ page }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 680, height: 580 });
+  await page.goto("/");
+  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await populateScrollableBuffer(page);
+  await page.keyboard.type("100Gzz");
+  await page.clock.runFor(1_200);
+
+  const canvas = page.getByTestId("nvim-grid");
+  const animationCount = Number((await canvas.getAttribute("data-scroll-animation-count")) ?? "0");
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.pauseAt(now + 1_000);
+
+  await page.keyboard.press("Control+e");
+  await expect(canvas).toHaveAttribute("data-scroll-state", /pending|animating/);
+  await page.clock.runFor(40);
+  const downward = await scrollLayerPixels(page);
+  const downwardVelocity = Number((await canvas.getAttribute("data-scroll-velocity")) ?? "0");
+  expect(downward.offset).toBeGreaterThan(-1);
+  expect(downward.offset).toBeLessThan(0);
+  expect(downwardVelocity).toBeGreaterThan(0);
+  expect(downward.nonTransparentPixels).toBeGreaterThan(0);
+
+  await page.keyboard.press("Control+y");
+  await expect(canvas).toHaveAttribute("data-last-scroll-row-delta", "-1");
+  await expect(canvas).toHaveAttribute("data-scroll-animation-count", String(animationCount + 1));
+  const reversed = await scrollLayerPixels(page);
+  expect(reversed.offset).toBeGreaterThan(0);
+  expect(reversed.offset).toBeLessThan(1);
+  expect(Number((await canvas.getAttribute("data-scroll-velocity")) ?? "0")).toBeCloseTo(
+    downwardVelocity,
+    5,
+  );
+  expect(await internalTransparentScrollRows(page)).toBe(0);
+
+  await page.clock.runFor(40);
+  const turning = await scrollLayerPixels(page);
+  expect(turning.frameCount).toBeGreaterThan(reversed.frameCount);
+  expect(turning.offset).not.toBeCloseTo(reversed.offset, 5);
+  expect(await internalTransparentScrollRows(page)).toBe(0);
+  expect(turning.nonTransparentPixels).toBeGreaterThan(0);
+  await page.clock.runFor(1_200);
+  await expect(canvas).toHaveAttribute("data-scroll-state", "idle");
+});
+
 test("animates the cursor without duplicating cursorline decorations", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();

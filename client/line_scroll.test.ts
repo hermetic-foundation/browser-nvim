@@ -131,6 +131,45 @@ describe("multigrid line scrolling", () => {
     expect(animator.diagnostics().frameCount).toBe(1);
   });
 
+  it("preserves velocity when an in-flight scroll reverses direction", () => {
+    const driver = new FakeAnimationDriver();
+    const animator = new LineScrollAnimator(() => undefined, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 3], [2, 1, 3]],
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false], [2, 2, 0, [["C"]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 3]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+    const down = [
+      ["grid_line", [2, 0, 0, [["B"]], false], [2, 1, 0, [["C"]], false], [2, 2, 0, [["D"]], false]],
+      ["win_viewport", [2, 1000, 1, 4, 2, 0, 10, 1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(down);
+    animator.synchronize(state.snapshot(), down, resolveGridLayouts(state.snapshot()));
+    driver.advance(16);
+    const velocityBeforeReverse = animator.diagnostics().velocities.get(2) ?? 0;
+    expect(velocityBeforeReverse).toBeGreaterThan(0);
+
+    const up = [
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false], [2, 2, 0, [["C"]], false]],
+      ["win_viewport", [2, 1000, 0, 3, 1, 0, 10, -1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(up);
+    animator.synchronize(state.snapshot(), up, resolveGridLayouts(state.snapshot()));
+
+    expect(animator.diagnostics().velocities.get(2)).toBeCloseTo(velocityBeforeReverse, 8);
+    expect(animator.views().get(2)?.position).toBeGreaterThan(0);
+    for (let frame = 0; frame < 10 && (animator.diagnostics().velocities.get(2) ?? 0) >= 0; frame += 1) {
+      driver.advance(16);
+    }
+    expect(animator.diagnostics().velocities.get(2)).toBeLessThan(0);
+    expect(animator.diagnostics().animationCount).toBe(1);
+  });
+
   it("snaps all retained motion for reduced-motion users", () => {
     const driver = new FakeAnimationDriver();
     let frames = 0;
