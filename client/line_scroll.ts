@@ -10,6 +10,21 @@ const SETTLE_VELOCITY_EPSILON = 0.1;
 const MAXIMUM_FRAME_DELTA_SECONDS = 1 / 30;
 const MINIMUM_MAXIMUM_LAG_ROWS = 4;
 const MAXIMUM_MAXIMUM_LAG_ROWS = 32;
+const INPUT_INTENT_TTL_MS = 250;
+const CONTINUOUS_INPUT_WINDOW_MS = 180;
+const MAXIMUM_PENDING_INPUTS = 24;
+const MAXIMUM_MOMENTUM_VELOCITY = 20;
+const KEYBOARD_VELOCITY_IMPULSE = 1.4;
+const WHEEL_VELOCITY_IMPULSE = 2.2;
+
+export type ScrollInputSource = "keyboard" | "wheel";
+
+interface ScrollInputIntent {
+  readonly direction: -1 | 1;
+  readonly grid: number | null;
+  readonly source: ScrollInputSource;
+  readonly timestamp: number;
+}
 
 interface AnimationDriver {
   readonly now: () => number;
@@ -22,6 +37,10 @@ interface WindowLineState {
   readonly history: RenderedLineRing;
   position: number;
   velocity: number;
+  lastImpulseAt: number;
+  lastImpulseDirection: -1 | 0 | 1;
+  lastImpulseSource: ScrollInputSource | null;
+  momentumStreak: number;
 }
 
 export interface LineScrollDiagnostics {
@@ -32,8 +51,31 @@ export interface LineScrollDiagnostics {
   readonly positions: ReadonlyMap<number, number>;
   readonly lastDeltas: ReadonlyMap<number, number>;
   readonly lastResetGrids: readonly number[];
+  readonly lastInputSources: ReadonlyMap<number, ScrollInputSource>;
+  readonly lastVelocityImpulses: ReadonlyMap<number, number>;
   readonly reducedMotion: boolean;
   readonly velocities: ReadonlyMap<number, number>;
+}
+
+export function scrollVelocityImpulse(
+  source: ScrollInputSource,
+  delta: number,
+  momentumStreak: number,
+): number {
+  if (!Number.isFinite(delta) || delta === 0) {
+    return 0;
+  }
+  const base = source === "wheel" ? WHEEL_VELOCITY_IMPULSE : KEYBOARD_VELOCITY_IMPULSE;
+  const distanceFactor = Math.min(2, Math.sqrt(Math.abs(delta)));
+  const streakFactor = 1 + Math.min(1.35, Math.max(0, momentumStreak) * 0.18);
+  return Math.sign(delta) * base * distanceFactor * streakFactor;
+}
+
+export function boundedMomentumVelocity(velocity: number, impulse: number): number {
+  return Math.max(
+    -MAXIMUM_MOMENTUM_VELOCITY,
+    Math.min(MAXIMUM_MOMENTUM_VELOCITY, velocity + impulse),
+  );
 }
 
 const DEFAULT_DRIVER: AnimationDriver = {
@@ -120,12 +162,27 @@ export class LineScrollAnimator {
   private lastFrameCount = 0;
   private lastDeltas: ReadonlyMap<number, number> = new Map();
   private lastResetGrids: readonly number[] = [];
+  private lastInputSources: ReadonlyMap<number, ScrollInputSource> = new Map();
+  private lastVelocityImpulses: ReadonlyMap<number, number> = new Map();
+  private pendingInputs: ScrollInputIntent[] = [];
 
   public constructor(
     private readonly onFrame: (timestamp?: number) => void,
     driver: AnimationDriver = DEFAULT_DRIVER,
   ) {
     this.driver = driver;
+  }
+
+  /** Records short-lived input intent; momentum is applied only after Neovim confirms a matching scroll. */
+  public noteInput(
+    source: ScrollInputSource,
+    direction: -1 | 1,
+    grid: number | null = null,
+  ): void {
+    this.pendingInputs.push({ source, direction, grid, timestamp: this.driver.now() });
+    if (this.pendingInputs.length > MAXIMUM_PENDING_INPUTS) {
+      this.pendingInputs.splice(0, this.pendingInputs.length - MAXIMUM_PENDING_INPUTS);
+    }
   }
 
   public synchronize(
@@ -136,6 +193,8 @@ export class LineScrollAnimator {
     const wasMoving = this.hasMotion();
     const deltas = multigridScrollDeltas(events, layouts);
     const resetGrids: number[] = [];
+    const inputSources = new Map<number, ScrollInputSource>();
+    const velocityImpulses = new Map<number, number>();
     const live = new Set<number>();
 
     for (const layout of layouts) {
@@ -158,7 +217,16 @@ export class LineScrollAnimator {
       if (state === undefined) {
         const history = new RenderedLineRing(rows.length, maximumLag);
         history.reset(rows);
-        state = { grid: layout.grid, history, position: 0, velocity: 0 };
+        state = {
+          grid: layout.grid,
+          history,
+          position: 0,
+          velocity: 0,
+          lastImpulseAt: Number.NEGATIVE_INFINITY,
+          lastImpulseDirection: 0,
+          lastImpulseSource: null,
+          momentumStreak: 0,
+        };
         this.states.set(layout.grid, state);
       } else {
         const delta = deltas.get(layout.grid) ?? 0;
@@ -174,6 +242,28 @@ export class LineScrollAnimator {
             -state.history.maximumLag,
             Math.min(state.history.maximumLag, state.position - result.retainedDelta),
           );
+          if (result.retainedDelta !== 0) {
+            const intent = this.consumeInput(layout.grid, result.retainedDelta);
+            if (intent !== null) {
+              const direction = Math.sign(result.retainedDelta) as -1 | 1;
+              const continuous =
+                state.lastImpulseSource === intent.source &&
+                state.lastImpulseDirection === direction &&
+                intent.timestamp - state.lastImpulseAt <= CONTINUOUS_INPUT_WINDOW_MS;
+              state.momentumStreak = continuous ? Math.min(8, state.momentumStreak + 1) : 0;
+              const impulse = scrollVelocityImpulse(
+                intent.source,
+                result.retainedDelta,
+                state.momentumStreak,
+              );
+              state.velocity = boundedMomentumVelocity(state.velocity, impulse);
+              state.lastImpulseAt = intent.timestamp;
+              state.lastImpulseDirection = direction;
+              state.lastImpulseSource = intent.source;
+              inputSources.set(layout.grid, intent.source);
+              velocityImpulses.set(layout.grid, impulse);
+            }
+          }
         }
       }
     }
@@ -184,6 +274,10 @@ export class LineScrollAnimator {
       this.lastDeltas = deltas;
     }
     this.lastResetGrids = resetGrids;
+    if (inputSources.size > 0) {
+      this.lastInputSources = inputSources;
+      this.lastVelocityImpulses = velocityImpulses;
+    }
 
     for (const grid of this.states.keys()) {
       if (!live.has(grid)) {
@@ -227,6 +321,8 @@ export class LineScrollAnimator {
       positions: new Map([...this.states].map(([grid, state]) => [grid, state.position])),
       lastDeltas: this.lastDeltas,
       lastResetGrids: this.lastResetGrids,
+      lastInputSources: this.lastInputSources,
+      lastVelocityImpulses: this.lastVelocityImpulses,
       reducedMotion: this.reducedMotion,
       velocities: new Map([...this.states].map(([grid, state]) => [grid, state.velocity])),
     };
@@ -249,7 +345,12 @@ export class LineScrollAnimator {
     for (const state of this.states.values()) {
       state.position = 0;
       state.velocity = 0;
+      state.lastImpulseAt = Number.NEGATIVE_INFINITY;
+      state.lastImpulseDirection = 0;
+      state.lastImpulseSource = null;
+      state.momentumStreak = 0;
     }
+    this.pendingInputs = [];
     this.stopFrameClock();
     this.onFrame();
   }
@@ -260,6 +361,9 @@ export class LineScrollAnimator {
     this.lastFrameCount = 0;
     this.lastDeltas = new Map();
     this.lastResetGrids = [];
+    this.lastInputSources = new Map();
+    this.lastVelocityImpulses = new Map();
+    this.pendingInputs = [];
     this.stopFrameClock();
     this.onFrame();
   }
@@ -270,6 +374,31 @@ export class LineScrollAnimator {
         Math.abs(state.position) > SETTLE_POSITION_EPSILON ||
         Math.abs(state.velocity) > SETTLE_VELOCITY_EPSILON,
     );
+  }
+
+  private consumeInput(grid: number, delta: number): ScrollInputIntent | null {
+    const now = this.driver.now();
+    this.pendingInputs = this.pendingInputs.filter(
+      (intent) => now - intent.timestamp <= INPUT_INTENT_TTL_MS,
+    );
+    const direction = Math.sign(delta);
+    let match = -1;
+    for (let index = this.pendingInputs.length - 1; index >= 0; index -= 1) {
+      const intent = this.pendingInputs[index];
+      if (
+        intent !== undefined &&
+        intent.direction === direction &&
+        (intent.grid === null || intent.grid === grid)
+      ) {
+        match = index;
+        break;
+      }
+    }
+    if (match < 0) {
+      return null;
+    }
+    const [intent] = this.pendingInputs.splice(match, 1);
+    return intent ?? null;
   }
 
   private startFrameClock(): void {

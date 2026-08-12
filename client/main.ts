@@ -9,6 +9,7 @@ import {
   CompositionInput,
   formatMouseModifiers,
   isBrowserPasteShortcut,
+  keyboardVerticalScrollDirection,
   pointerActionToNvim,
   pointerButtonToNvim,
   wheelToNvim,
@@ -97,6 +98,12 @@ function publishLineScrollDiagnostics(): void {
   canvas.dataset.lineScrollPositions = JSON.stringify(Object.fromEntries(diagnostics.positions));
   canvas.dataset.lineScrollLastDeltas = JSON.stringify(Object.fromEntries(diagnostics.lastDeltas));
   canvas.dataset.lineScrollLastResetGrids = JSON.stringify(diagnostics.lastResetGrids);
+  canvas.dataset.lineScrollInputSources = JSON.stringify(
+    Object.fromEntries(diagnostics.lastInputSources),
+  );
+  canvas.dataset.lineScrollVelocityImpulses = JSON.stringify(
+    Object.fromEntries(diagnostics.lastVelocityImpulses),
+  );
   canvas.dataset.scrollState = state;
   canvas.dataset.scrollAnimationCount = String(diagnostics.animationCount);
   canvas.dataset.scrollFrameCount = String(diagnostics.frameCount);
@@ -336,6 +343,9 @@ canvas.addEventListener(
       return;
     }
     const point = mouseGridPoint(event.clientX, event.clientY);
+    if (action === "up" || action === "down") {
+      lineScrollAnimator.noteInput("wheel", action === "down" ? 1 : -1, point.grid);
+    }
     sendWhenReady((active) =>
       active.mouse({
         button: "wheel",
@@ -362,6 +372,10 @@ input.addEventListener("keydown", (event) => {
   }
   const keys = composition.keydown(event);
   if (keys !== null) {
+    const direction = keyboardVerticalScrollDirection(event);
+    if (direction !== null) {
+      lineScrollAnimator.noteInput("keyboard", direction);
+    }
     event.preventDefault();
     sendWhenReady((active) => active.input(keys));
   }

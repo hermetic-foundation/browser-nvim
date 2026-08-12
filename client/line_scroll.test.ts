@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import { NvimGridState } from "./grid";
 import { resolveGridLayouts } from "./layout";
-import { LineScrollAnimator, multigridScrollDeltas } from "./line_scroll";
+import {
+  boundedMomentumVelocity,
+  LineScrollAnimator,
+  multigridScrollDeltas,
+  scrollVelocityImpulse,
+} from "./line_scroll";
 
 class FakeAnimationDriver {
   private callback: FrameRequestCallback | null = null;
@@ -37,6 +42,18 @@ function lineLabels(animator: LineScrollAnimator, grid: number): Array<string | 
 }
 
 describe("multigrid line scrolling", () => {
+  it("ramps source-specific impulses while bounding accumulated velocity", () => {
+    const keyboard = scrollVelocityImpulse("keyboard", 1, 0);
+    const repeatedKeyboard = scrollVelocityImpulse("keyboard", 1, 4);
+    const wheel = scrollVelocityImpulse("wheel", 1, 0);
+
+    expect(keyboard).toBeGreaterThan(0);
+    expect(repeatedKeyboard).toBeGreaterThan(keyboard);
+    expect(wheel).toBeGreaterThan(keyboard);
+    expect(boundedMomentumVelocity(19, 100)).toBe(20);
+    expect(boundedMomentumVelocity(-19, -100)).toBe(-20);
+  });
+
   it("prefers semantic viewport deltas and accepts exact inner-grid copies", () => {
     const state = new NvimGridState();
     state.applyRedraw([
@@ -168,6 +185,81 @@ describe("multigrid line scrolling", () => {
     }
     expect(animator.diagnostics().velocities.get(2)).toBeLessThan(0);
     expect(animator.diagnostics().animationCount).toBe(1);
+  });
+
+  it("accelerates confirmed repeated input, coasts after release, and brakes on reversal", () => {
+    const driver = new FakeAnimationDriver();
+    const animator = new LineScrollAnimator(() => undefined, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 3], [2, 1, 3]],
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false], [2, 2, 0, [["C"]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 3]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+
+    const scroll = (labels: readonly string[], delta: -1 | 1): void => {
+      const events = [
+        ["grid_line", [2, 0, 0, [[labels[0]]], false], [2, 1, 0, [[labels[1]]], false], [2, 2, 0, [[labels[2]]], false]],
+        ["win_viewport", [2, 1000, 1, 4, 2, 0, 10, delta]],
+        ["flush", []],
+      ];
+      state.applyRedraw(events);
+      animator.synchronize(state.snapshot(), events, resolveGridLayouts(state.snapshot()));
+    };
+
+    animator.noteInput("keyboard", 1);
+    scroll(["B", "C", "D"], 1);
+    const firstVelocity = animator.diagnostics().velocities.get(2) ?? 0;
+    expect(firstVelocity).toBeCloseTo(scrollVelocityImpulse("keyboard", 1, 0));
+    expect(animator.diagnostics().lastInputSources.get(2)).toBe("keyboard");
+
+    driver.advance(16);
+    animator.noteInput("keyboard", 1);
+    scroll(["C", "D", "E"], 1);
+    const acceleratedVelocity = animator.diagnostics().velocities.get(2) ?? 0;
+    expect(acceleratedVelocity).toBeGreaterThan(firstVelocity);
+    expect(animator.diagnostics().lastVelocityImpulses.get(2)).toBeGreaterThan(firstVelocity);
+
+    const positionBeforeCoast = animator.views().get(2)?.position ?? 0;
+    driver.advance(16);
+    const positionAfterCoast = animator.views().get(2)?.position ?? 0;
+    const velocityBeforeReverse = animator.diagnostics().velocities.get(2) ?? 0;
+    expect(positionAfterCoast).toBeGreaterThan(positionBeforeCoast);
+    expect(velocityBeforeReverse).toBeGreaterThan(0);
+
+    animator.noteInput("keyboard", -1);
+    scroll(["B", "C", "D"], -1);
+    const brakingVelocity = animator.diagnostics().velocities.get(2) ?? 0;
+    expect(brakingVelocity).toBeGreaterThan(0);
+    expect(brakingVelocity).toBeLessThan(velocityBeforeReverse);
+    expect(animator.diagnostics().lastVelocityImpulses.get(2)).toBeLessThan(0);
+  });
+
+  it("ignores expired or direction-mismatched input intent", () => {
+    const driver = new FakeAnimationDriver();
+    const animator = new LineScrollAnimator(() => undefined, driver);
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 2], [2, 1, 2]],
+      ["grid_line", [2, 0, 0, [["A"]], false], [2, 1, 0, [["B"]], false]],
+      ["win_pos", [2, 1000, 0, 0, 1, 2]],
+      ["flush", []],
+    ]);
+    animator.synchronize(state.snapshot(), [], resolveGridLayouts(state.snapshot()));
+    animator.noteInput("wheel", -1, 2);
+    driver.advance(300);
+    const events = [
+      ["grid_line", [2, 0, 0, [["B"]], false], [2, 1, 0, [["C"]], false]],
+      ["win_viewport", [2, 1000, 1, 3, 2, 0, 10, 1]],
+      ["flush", []],
+    ];
+    state.applyRedraw(events);
+    animator.synchronize(state.snapshot(), events, resolveGridLayouts(state.snapshot()));
+
+    expect(animator.diagnostics().velocities.get(2)).toBe(0);
+    expect(animator.diagnostics().lastInputSources.size).toBe(0);
   });
 
   it("snaps all retained motion for reduced-motion users", () => {

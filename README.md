@@ -41,7 +41,11 @@ equivalent when a literal Ctrl-V command is needed.
 Smooth scrolling animates Neovim's flushed vertical `grid_scroll` regions and
 semantic `win_viewport.scroll_delta` updates with a 300 ms spring response while
 keeping the logical screen, cursor, and accessibility mirror on the newest
-authoritative redraw. It snaps directly to that redraw for reduced motion,
+authoritative redraw. Confirmed repeated `j`/`k`, arrow, page, Ctrl-scroll, and
+wheel input adds bounded source-specific velocity: sustained input accelerates,
+release coasts briefly, and opposite input brakes before reversing. Raw browser
+input never moves pixels by itself; an expiring intent must match Neovim's next
+semantic viewport delta. It snaps directly to that redraw for reduced motion,
 resizes, unsupported horizontal copies, and structurally incompatible updates.
 Cursor cells use a separate 150 ms spring that composes with the viewport's
 moving coordinate frame, so ordinary movement and wheel-driven cursor changes
