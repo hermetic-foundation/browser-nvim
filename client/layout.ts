@@ -26,9 +26,14 @@ export interface HitGridPoint extends ScreenGridPoint {
 }
 
 const ROOT_MARGINS: GridViewportMargins = Object.freeze({ top: 0, bottom: 0, left: 0, right: 0 });
+const RESOLVED_LAYOUTS = new WeakMap<NvimUiSnapshot, readonly ResolvedGridLayout[]>();
 
 /** Resolves multigrid anchors into root-grid coordinates and returns back-to-front draw order. */
 export function resolveGridLayouts(snapshot: NvimUiSnapshot): readonly ResolvedGridLayout[] {
+  const cached = RESOLVED_LAYOUTS.get(snapshot);
+  if (cached !== undefined) {
+    return cached;
+  }
   const resolved = new Map<number, ResolvedGridLayout>();
   const resolving = new Set<number>();
   const root = snapshot.grids.get(PRIMARY_GRID_ID);
@@ -101,12 +106,14 @@ export function resolveGridLayouts(snapshot: NvimUiSnapshot): readonly ResolvedG
     resolve(gridId);
   }
 
-  return [...resolved.values()].sort(
+  const layouts = [...resolved.values()].sort(
     (left, right) =>
       left.zIndex - right.zIndex ||
       (left.kind === "root" ? -1 : 0) - (right.kind === "root" ? -1 : 0) ||
       left.grid - right.grid,
   );
+  RESOLVED_LAYOUTS.set(snapshot, layouts);
+  return layouts;
 }
 
 export function screenGridPoint(

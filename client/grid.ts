@@ -232,7 +232,9 @@ export class NvimGridState {
   private readonly mutableHighlights = new Map<number, HighlightDefinition>();
   private readonly resolvedHighlights = new Map<number, ResolvedHighlight>();
   private readonly mutablePlacements = new Map<number, GridPlacement>();
+  private cachedSnapshot: NvimUiSnapshot | null = null;
   private currentRevision = 0;
+  private currentPaletteRevision = 0;
   private currentDefaultColors: DefaultColors | null = null;
   private currentCursor: GridCursor | null = null;
   private cursorStyleEnabled = false;
@@ -247,6 +249,10 @@ export class NvimGridState {
 
   public get revision(): number {
     return this.currentRevision;
+  }
+
+  public get paletteRevision(): number {
+    return this.currentPaletteRevision;
   }
 
   public get defaultColors(): DefaultColors | null {
@@ -294,6 +300,7 @@ export class NvimGridState {
   }
 
   public applyRedraw(events: readonly unknown[]): number | null {
+    this.cachedSnapshot = null;
     let flushed = false;
 
     for (const rawEvent of events) {
@@ -361,13 +368,16 @@ export class NvimGridState {
   }
 
   public snapshot(): NvimUiSnapshot {
+    if (this.cachedSnapshot !== null) {
+      return this.cachedSnapshot;
+    }
     const grids = new Map<number, GridSnapshot>();
     for (const [id, grid] of this.mutableGrids) {
       grids.set(id, snapshotGrid(grid));
     }
     const primaryGrid = grids.get(PRIMARY_GRID_ID) ?? null;
 
-    return {
+    const snapshot = {
       revision: this.currentRevision,
       grids,
       placements: new Map(this.mutablePlacements),
@@ -384,6 +394,8 @@ export class NvimGridState {
       bellCount: this.currentBellCount,
       visualBellCount: this.currentVisualBellCount,
     };
+    this.cachedSnapshot = snapshot;
+    return snapshot;
   }
 
   private applyEvent(name: string, parameters: readonly unknown[]): void {
@@ -485,6 +497,7 @@ export class NvimGridState {
       ctermForeground: integer(parameters[3]),
       ctermBackground: integer(parameters[4]),
     };
+    this.currentPaletteRevision += 1;
     this.resolvedHighlights.clear();
   }
 
@@ -501,6 +514,7 @@ export class NvimGridState {
       rgb: parseHighlightAttributes(attributes),
       info,
     });
+    this.currentPaletteRevision += 1;
     this.resolvedHighlights.delete(id);
   }
 

@@ -4,6 +4,18 @@ import { NvimGridState } from "./grid";
 import { composedGridText, gridPointFromScreen, resolveGridLayouts, screenGridPoint } from "./layout";
 
 describe("multigrid layout resolution", () => {
+  it("reuses resolved geometry for the same immutable UI snapshot", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 10, 5], [2, 8, 4]],
+      ["win_pos", [2, 1000, 1, 1, 8, 4]],
+      ["flush", []],
+    ]);
+    const snapshot = state.snapshot();
+
+    expect(resolveGridLayouts(snapshot)).toBe(resolveGridLayouts(snapshot));
+  });
+
   it("orders normal windows and recursively anchored floats back to front", () => {
     const state = new NvimGridState();
     state.applyRedraw([

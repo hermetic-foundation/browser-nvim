@@ -39,6 +39,28 @@ describe("FlushedRedrawBatcher", () => {
 });
 
 describe("NvimGridState", () => {
+  it("reuses immutable snapshots until the next redraw mutation", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [PRIMARY_GRID_ID, 2, 1]],
+      ["grid_line", [PRIMARY_GRID_ID, 0, 0, [["A"], ["B"]], false]],
+      ["flush", []],
+    ]);
+
+    const first = state.snapshot();
+    expect(state.snapshot()).toBe(first);
+    state.applyRedraw([
+      ["grid_line", [PRIMARY_GRID_ID, 0, 1, [["C"]], false]],
+      ["flush", []],
+    ]);
+
+    const second = state.snapshot();
+    expect(second).not.toBe(first);
+    expect(second.primaryText).toBe("AC");
+    expect(first.primaryText).toBe("AB");
+    expect(state.snapshot()).toBe(second);
+  });
+
   it("applies grouped redraw tuples in order and revises only on flush", () => {
     const state = new NvimGridState();
 
