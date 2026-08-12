@@ -7,8 +7,7 @@ export const DEFAULT_SCROLL_ANIMATION_DURATION_MS = 300;
 
 const SETTLE_POSITION_EPSILON = 0.01;
 const SETTLE_VELOCITY_EPSILON = 0.1;
-const MINIMUM_MAX_FRAME_DELTA_SECONDS = 1 / 30;
-const MAXIMUM_MAX_FRAME_DELTA_SECONDS = 0.1;
+const MAXIMUM_FRAME_DELTA_SECONDS = 1 / 30;
 const MINIMUM_MAXIMUM_LAG_ROWS = 4;
 const MAXIMUM_MAXIMUM_LAG_ROWS = 32;
 
@@ -51,15 +50,6 @@ function maximumLagForHeight(height: number): number {
   return Math.max(
     MINIMUM_MAXIMUM_LAG_ROWS,
     Math.min(MAXIMUM_MAXIMUM_LAG_ROWS, Math.ceil(height / 2)),
-  );
-}
-
-/** Keeps large catch-up jumps visible without making small motions linger on slow canvases. */
-function maximumFrameDeltaForDistance(distance: number): number {
-  const largeMotionRatio = Math.max(0, Math.min(1, (distance - 1) / 3));
-  return (
-    MAXIMUM_MAX_FRAME_DELTA_SECONDS -
-    largeMotionRatio * (MAXIMUM_MAX_FRAME_DELTA_SECONDS - MINIMUM_MAX_FRAME_DELTA_SECONDS)
   );
 }
 
@@ -304,7 +294,7 @@ export class LineScrollAnimator {
     this.frameCount += 1;
     for (const state of this.states.values()) {
       const distance = Math.abs(state.position);
-      const deltaSeconds = Math.min(elapsedSeconds, maximumFrameDeltaForDistance(distance));
+      const deltaSeconds = Math.min(elapsedSeconds, MAXIMUM_FRAME_DELTA_SECONDS);
       const catchUpFactor = Math.min(2.5, 1 + distance / 4);
       const next = advanceCriticalSpring(
         state,

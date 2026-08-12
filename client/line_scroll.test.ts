@@ -103,7 +103,7 @@ describe("multigrid line scrolling", () => {
     expect(frames).toBe(1);
   });
 
-  it("limits a late callback to one perceptible spring step", () => {
+  it("limits a late callback to one display-sized spring step", () => {
     const driver = new FakeAnimationDriver();
     const animator = new LineScrollAnimator(() => undefined, driver);
     const state = new NvimGridState();
@@ -126,8 +126,8 @@ describe("multigrid line scrolling", () => {
 
     const position = animator.views().get(2)?.position;
     expect(position).toBeDefined();
-    expect(position).toBeLessThan(-0.25);
-    expect(position).toBeGreaterThan(-0.75);
+    expect(position).toBeLessThan(-0.85);
+    expect(position).toBeGreaterThan(-0.98);
     expect(animator.diagnostics().frameCount).toBe(1);
   });
 
