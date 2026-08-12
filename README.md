@@ -132,6 +132,27 @@ animation canvas for an internal transparent seam while repeatedly interrupting
 Treesitter-context case additionally checks every sampled upward frame for full
 tiling and extra cursor-line trails while retaining screenshots for visual review.
 
+### Frame profiling
+
+Append `?profile` to the browser URL to enable bounded client-side performance
+diagnostics. The profiler correlates animation-frame cadence and canvas work with
+the redraw batches and rendered-line history synchronization that preceded each
+frame. It is disabled by default, so normal sessions do not read extra clocks or
+retain profiling samples.
+
+From the browser console, reset a capture before an interaction and inspect it
+after the scroll settles:
+
+```js
+window.__browserNvimPerformance.reset();
+window.__browserNvimPerformance.snapshot();
+```
+
+The snapshot reports median, p95, and maximum timings plus per-frame grid, cell,
+background-fill, glyph, decoration, and highlight-lookup counts. The same capture
+is exercised by Playwright in `tests/e2e/performance.spec.ts` for both clean and
+configured Neovim sessions.
+
 ## Security
 
 The default loopback bind is intentional. A connected browser can control a
