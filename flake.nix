@@ -50,9 +50,14 @@
           cp -r dist/client/. "$out/share/browser-nvim/client/"
           cp dist/launcher/index.mjs "$out/share/browser-nvim/launcher/index.mjs"
           cp dist/server/index.cjs "$out/share/browser-nvim/server/index.cjs"
+          cp dist/server/worker.cjs "$out/share/browser-nvim/server/worker.cjs"
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim" \
             --add-flags "$out/share/browser-nvim/server/index.cjs" \
             --set BROWSER_NVIM_STATIC_DIR "$out/share/browser-nvim/client" \
+            --set BROWSER_NVIM_WORKER "$out/bin/browser-nvim-worker" \
+            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim]}
+          makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim-worker" \
+            --add-flags "$out/share/browser-nvim/server/worker.cjs" \
             --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim]}
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim-launch" \
             --add-flags "$out/share/browser-nvim/launcher/index.mjs" \
@@ -131,38 +136,80 @@
         };
       }
       // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-        nixos-module = pkgs.testers.runNixOSTest {
-          name = "browser-nvim-user-service";
-          nodes.machine = {pkgs, ...}: {
-            imports = [self.nixosModules.default];
-            services.browser-nvim = {
-              enable = true;
-              package = self.packages.${system}.default;
-              neovim = pkgs.lib.getExe pkgs.neovim;
-              arguments = ["--clean" "-n" "-i" "NONE"];
-              maxSessions = 2;
-            };
-            users.users.editor = {
-              isNormalUser = true;
-              uid = 1000;
-              linger = true;
-            };
-            environment.systemPackages = [pkgs.curl pkgs.jq];
-          };
-          testScript = ''
-            start_all()
-            machine.wait_for_unit("multi-user.target")
-            machine.wait_for_unit("user@1000.service")
-            machine.succeed("systemctl --machine=editor@ --user start browser-nvim.service")
-            machine.wait_until_succeeds("test -s /run/user/1000/browser-nvim/endpoint.json")
-            machine.succeed("test $(stat -c %a /run/user/1000/browser-nvim) = 700")
-            machine.succeed("test $(stat -c %a /run/user/1000/browser-nvim/endpoint.json) = 600")
-            machine.succeed("test $(jq -r .host /run/user/1000/browser-nvim/endpoint.json) = 127.0.0.1")
-            machine.succeed("endpoint=/run/user/1000/browser-nvim/endpoint.json; port=$(jq -r .port $endpoint); token=$(jq -r .token $endpoint); nonce=$(jq -r .nonce $endpoint); test $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/api/health) = 403; test $(curl -s -H \"Authorization: Bearer $token\" -H \"X-Browser-Nvim-Nonce: $nonce\" http://127.0.0.1:$port/api/health | jq -r .status) = ok")
-            machine.succeed("systemctl --machine=editor@ --user stop browser-nvim.service")
-            machine.wait_until_succeeds("test ! -e /run/user/1000/browser-nvim/endpoint.json")
+        nixos-module = let
+          restartClient = pkgs.writeText "browser-nvim-restart-client.mjs" ''
+            import { readFileSync, writeFileSync } from "node:fs";
+
+            const [endpointPath, markerPath, requestedSession] = process.argv.slice(2);
+            const endpoint = JSON.parse(readFileSync(endpointPath, "utf8"));
+            const query = requestedSession ? `?session=''${requestedSession}` : "";
+            const socket = new WebSocket(
+              `ws://''${endpoint.host}:''${endpoint.port}/api/nvim''${query}`,
+              ["browser-nvim", `browser-nvim.auth.''${endpoint.token}`],
+            );
+            const timeout = setTimeout(() => process.exit(2), 15000);
+            socket.addEventListener("open", () => {
+              socket.send(JSON.stringify({ type: "attach", columns: 80, rows: 24 }));
+            });
+            socket.addEventListener("message", (event) => {
+              const message = JSON.parse(String(event.data));
+              if (message.type !== "ready") return;
+              clearTimeout(timeout);
+              if (!requestedSession) {
+                socket.send(JSON.stringify({ type: "input", keys: "iVM_RESTART_STATE<Esc>" }));
+              }
+              writeFileSync(markerPath, JSON.stringify({ sessionId: message.sessionId }));
+            });
+            socket.addEventListener("close", (event) => {
+              clearTimeout(timeout);
+              process.exit(event.code === 1012 ? 0 : 3);
+            });
           '';
-        };
+        in
+          pkgs.testers.runNixOSTest {
+            name = "browser-nvim-user-service";
+            nodes.machine = {pkgs, ...}: {
+              imports = [self.nixosModules.default];
+              services.browser-nvim = {
+                enable = true;
+                package = self.packages.${system}.default;
+                neovim = pkgs.lib.getExe pkgs.neovim;
+                arguments = ["--clean" "-n" "-i" "NONE"];
+                maxSessions = 2;
+              };
+              systemd.user.services.browser-nvim.environment.BROWSER_NVIM_ENABLE_TEST_API = "1";
+              users.users.editor = {
+                isNormalUser = true;
+                uid = 1000;
+                linger = true;
+              };
+              environment.systemPackages = [pkgs.curl pkgs.jq pkgs.nodejs_24];
+            };
+            testScript = ''
+              start_all()
+              machine.wait_for_unit("multi-user.target")
+              machine.wait_for_unit("user@1000.service")
+              machine.succeed("systemctl --machine=editor@ --user start browser-nvim.service")
+              machine.wait_until_succeeds("test -s /run/user/1000/browser-nvim/endpoint.json")
+              machine.succeed("test $(stat -c %a /run/user/1000/browser-nvim) = 700")
+              machine.succeed("test $(stat -c %a /run/user/1000/browser-nvim/endpoint.json) = 600")
+              machine.succeed("test $(jq -r .host /run/user/1000/browser-nvim/endpoint.json) = 127.0.0.1")
+              machine.succeed("endpoint=/run/user/1000/browser-nvim/endpoint.json; port=$(jq -r .port $endpoint); token=$(jq -r .token $endpoint); nonce=$(jq -r .nonce $endpoint); test $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/api/health) = 403; test $(curl -s -H \"Authorization: Bearer $token\" -H \"X-Browser-Nvim-Nonce: $nonce\" http://127.0.0.1:$port/api/health | jq -r .status) = ok")
+              machine.succeed("runuser -u editor -- sh -c '${pkgs.nodejs_24}/bin/node ${restartClient} /run/user/1000/browser-nvim/endpoint.json /tmp/first-session.json >/tmp/browser-client.log 2>&1 & echo $! >/tmp/browser-client.pid'")
+              machine.wait_until_succeeds("test -s /tmp/first-session.json")
+              machine.wait_until_succeeds("endpoint=/run/user/1000/browser-nvim/endpoint.json; port=$(jq -r .port $endpoint); curl -s http://127.0.0.1:$port/api/test/sessions | jq -e '[.[].bufferLines[]?] | any(contains(\"VM_RESTART_STATE\"))'")
+              machine.succeed("cp /run/user/1000/browser-nvim/endpoint.json /tmp/first-endpoint.json; session=$(jq -r .sessionId /tmp/first-session.json); jq -r .pid /run/user/1000/browser-nvim/sessions/$session/worker.json >/tmp/first-worker-pid")
+              machine.succeed("systemctl --machine=editor@ --user restart browser-nvim.service")
+              machine.wait_until_succeeds("test -s /run/user/1000/browser-nvim/endpoint.json && test $(jq -r .pid /run/user/1000/browser-nvim/endpoint.json) != $(jq -r .pid /tmp/first-endpoint.json)")
+              machine.succeed("test $(jq -r .port /run/user/1000/browser-nvim/endpoint.json) = $(jq -r .port /tmp/first-endpoint.json); test $(jq -r .token /run/user/1000/browser-nvim/endpoint.json) = $(jq -r .token /tmp/first-endpoint.json); session=$(jq -r .sessionId /tmp/first-session.json); test $(cat /tmp/first-worker-pid) = $(jq -r .pid /run/user/1000/browser-nvim/sessions/$session/worker.json)")
+              machine.succeed("session=$(jq -r .sessionId /tmp/first-session.json); runuser -u editor -- sh -c '${pkgs.nodejs_24}/bin/node ${restartClient} /run/user/1000/browser-nvim/endpoint.json /tmp/second-session.json '$session' >/tmp/browser-reconnect.log 2>&1 & echo $! >/tmp/browser-reconnect.pid'")
+              machine.wait_until_succeeds("test -s /tmp/second-session.json")
+              machine.wait_until_succeeds("endpoint=/run/user/1000/browser-nvim/endpoint.json; port=$(jq -r .port $endpoint); curl -s http://127.0.0.1:$port/api/test/sessions | jq -e '[.[].bufferLines[]?] | any(contains(\"VM_RESTART_STATE\"))'")
+              machine.succeed("kill $(cat /tmp/browser-reconnect.pid)")
+              machine.succeed("systemctl --machine=editor@ --user stop browser-nvim.service")
+              machine.wait_until_succeeds("test ! -e /run/user/1000/browser-nvim/endpoint.json")
+            '';
+          };
       });
 
     devShells = forAllSystems (system: let

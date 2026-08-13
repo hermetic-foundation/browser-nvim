@@ -68,6 +68,7 @@ export interface StartingMessage {
 export interface ReadyMessage {
   readonly type: "ready";
   readonly protocolVersion: number;
+  readonly sessionId: string;
   readonly version: ApiVersion;
   readonly uiOptions: readonly string[];
 }
@@ -90,4 +91,3 @@ export interface ExitMessage {
 }
 
 export type ServerMessage = StartingMessage | ReadyMessage | RedrawMessage | ErrorMessage | ExitMessage;
-

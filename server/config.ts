@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
 import { DEFAULT_HOST, DEFAULT_PORT } from "../shared/constants";
 
@@ -12,6 +12,8 @@ export interface ServerConfig {
   readonly workingDirectory: string;
   readonly enableTestApi: boolean;
   readonly maxSessions: number;
+  readonly workerArguments: readonly string[];
+  readonly workerExecutable: string;
 }
 
 function parsePort(raw: string): number {
@@ -72,6 +74,11 @@ export function readServerConfig(
     workingDirectory: resolve(environment.BROWSER_NVIM_CWD ?? process.cwd()),
     enableTestApi: environment.BROWSER_NVIM_ENABLE_TEST_API === "1",
     maxSessions: parseMaxSessions(environment.BROWSER_NVIM_MAX_SESSIONS ?? "4"),
+    workerArguments:
+      environment.BROWSER_NVIM_WORKER === undefined
+        ? [resolve(dirname(process.argv[1] ?? "dist/server/index.cjs"), "worker.cjs")]
+        : [],
+    workerExecutable: environment.BROWSER_NVIM_WORKER ?? process.execPath,
   };
 }
 

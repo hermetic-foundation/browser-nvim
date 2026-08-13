@@ -4,7 +4,12 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { createRuntimeState, parseEndpointState, RuntimeStateError } from "./runtime-state";
+import {
+  createRuntimeState,
+  IDENTITY_FILE_NAME,
+  parseEndpointState,
+  RuntimeStateError,
+} from "./runtime-state";
 
 describe("runtime endpoint discovery", () => {
   it("publishes and removes a private versioned endpoint", async () => {
@@ -28,5 +33,20 @@ describe("runtime endpoint discovery", () => {
     const state = await createRuntimeState(root);
     await expect(createRuntimeState(root)).rejects.toBeInstanceOf(RuntimeStateError);
     await state.close();
+  });
+
+  it("retains a private endpoint identity across daemon generations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "browser-nvim-runtime-identity-"));
+    const first = await createRuntimeState(root);
+    const firstEndpoint = await first.publish(48_321);
+    await first.close();
+
+    const identityPath = join(root, IDENTITY_FILE_NAME);
+    expect((await stat(identityPath)).mode & 0o777).toBe(0o600);
+    const second = await createRuntimeState(root);
+    expect(second.preferredPort).toBe(firstEndpoint.port);
+    expect(second.token).toBe(firstEndpoint.token);
+    expect(second.nonce).not.toBe(firstEndpoint.nonce);
+    await second.close();
   });
 });

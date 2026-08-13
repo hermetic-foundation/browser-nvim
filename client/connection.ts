@@ -52,6 +52,7 @@ export interface NvimConnectionOptions extends NvimConnectionHandlers {
   readonly baseUrl?: string | URL;
   readonly columns: number;
   readonly rows: number;
+  readonly sessionId?: string;
   readonly token?: string;
   readonly webSocketFactory?: WebSocketFactory;
 }
@@ -116,9 +117,13 @@ function parseServerMessage(data: unknown): ServerMessage {
       if (!Array.isArray(value.uiOptions) || !value.uiOptions.every((item) => typeof item === "string")) {
         throw new Error("ready.uiOptions must be an array of strings");
       }
+      if (typeof value.sessionId !== "string" || !/^[a-f0-9]{32}$/.test(value.sessionId)) {
+        throw new Error("ready.sessionId must be a session identifier");
+      }
       return {
         type: "ready",
         protocolVersion: value.protocolVersion,
+        sessionId: value.sessionId,
         version: parseApiVersion(value.version),
         uiOptions: value.uiOptions,
       };
@@ -159,8 +164,17 @@ function browserPageUrl(): string {
   return globalThis.location.href;
 }
 
-export function nvimWebSocketUrl(baseUrl: string | URL = browserPageUrl()): string {
+export function nvimWebSocketUrl(
+  baseUrl: string | URL = browserPageUrl(),
+  sessionId?: string,
+): string {
   const url = new URL("/api/nvim", baseUrl);
+  if (sessionId !== undefined) {
+    if (!/^[a-f0-9]{32}$/.test(sessionId)) {
+      throw new Error("sessionId must be a browser-nvim session identifier");
+    }
+    url.searchParams.set("session", sessionId);
+  }
   if (url.protocol === "http:") {
     url.protocol = "ws:";
   } else if (url.protocol === "https:") {
@@ -193,7 +207,10 @@ export class NvimConnection {
     this.initialColumns = options.columns;
     this.initialRows = options.rows;
     const factory = options.webSocketFactory ?? defaultWebSocketFactory;
-    this.socket = factory(nvimWebSocketUrl(options.baseUrl), nvimWebSocketProtocols(options.token));
+    this.socket = factory(
+      nvimWebSocketUrl(options.baseUrl, options.sessionId),
+      nvimWebSocketProtocols(options.token),
+    );
 
     this.socket.addEventListener("open", this.handleOpen);
     this.socket.addEventListener("message", this.handleMessage);

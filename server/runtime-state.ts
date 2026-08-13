@@ -3,7 +3,14 @@ import { chmod, lstat, mkdir, open, readFile, rename, rm } from "node:fs/promise
 import { dirname, join } from "node:path";
 
 export const ENDPOINT_FILE_NAME = "endpoint.json";
+export const IDENTITY_FILE_NAME = "identity.json";
 const LOCK_DIRECTORY_NAME = "service.lock";
+
+interface RuntimeIdentity {
+  readonly version: 1;
+  readonly port: number;
+  readonly token: string;
+}
 
 export interface EndpointState {
   readonly version: 1;
@@ -17,6 +24,7 @@ export interface EndpointState {
 export interface RuntimeState {
   readonly endpointPath: string;
   readonly nonce: string;
+  readonly preferredPort: number;
   readonly token: string;
   publish(port: number): Promise<EndpointState>;
   close(): Promise<void>;
@@ -65,6 +73,42 @@ async function writePrivateFile(path: string, contents: string): Promise<void> {
     await handle.sync();
   } finally {
     await handle.close();
+  }
+}
+
+function parseRuntimeIdentity(value: unknown): RuntimeIdentity | undefined {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const identity = value as Partial<RuntimeIdentity>;
+  if (
+    identity.version !== 1 ||
+    !Number.isInteger(identity.port) ||
+    (identity.port ?? 0) < 1 ||
+    (identity.port ?? 0) > 65_535 ||
+    typeof identity.token !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/.test(identity.token)
+  ) {
+    return undefined;
+  }
+  return identity as RuntimeIdentity;
+}
+
+async function readPrivateIdentity(path: string): Promise<RuntimeIdentity | undefined> {
+  try {
+    const status = await lstat(path);
+    if (
+      !status.isFile() ||
+      status.isSymbolicLink() ||
+      status.uid !== process.getuid?.() ||
+      (status.mode & 0o077) !== 0 ||
+      status.size > 16 * 1024
+    ) {
+      return undefined;
+    }
+    return parseRuntimeIdentity(JSON.parse(await readFile(path, "utf8")) as unknown);
+  } catch {
+    return undefined;
   }
 }
 
@@ -134,15 +178,18 @@ export async function createRuntimeState(directory: string): Promise<RuntimeStat
   }
   await ensurePrivateDirectory(directory);
   const endpointPath = join(directory, ENDPOINT_FILE_NAME);
+  const identityPath = join(directory, IDENTITY_FILE_NAME);
   const lockPath = await acquireLock(directory, endpointPath);
+  const identity = await readPrivateIdentity(identityPath);
   const nonce = randomBytes(16).toString("hex");
-  const token = randomBytes(32).toString("base64url");
+  const token = identity?.token ?? randomBytes(32).toString("base64url");
   let published = false;
   let closed = false;
 
   return {
     endpointPath,
     nonce,
+    preferredPort: identity?.port ?? 0,
     token,
     async publish(port) {
       if (closed || published || !Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -163,6 +210,15 @@ export async function createRuntimeState(directory: string): Promise<RuntimeStat
       await writePrivateFile(temporaryPath, `${JSON.stringify(state)}\n`);
       await chmod(temporaryPath, 0o600);
       await rename(temporaryPath, endpointPath);
+      const identityTemporaryPath = join(
+        dirname(identityPath),
+        `.identity-${String(process.pid)}-${randomBytes(6).toString("hex")}.tmp`,
+      );
+      await writePrivateFile(
+        identityTemporaryPath,
+        `${JSON.stringify({ version: 1, port, token } satisfies RuntimeIdentity)}\n`,
+      );
+      await rename(identityTemporaryPath, identityPath);
       published = true;
       return state;
     },

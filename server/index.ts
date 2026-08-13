@@ -1,22 +1,32 @@
 import { timingSafeEqual } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdtempSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { extname, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { extname, join, resolve, sep } from "node:path";
 
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { APP_NAME } from "../shared/constants";
 import { MAX_TEXT_BYTES } from "../shared/protocol";
 import { isAllowedWebSocketOrigin, readServerConfig } from "./config";
 import { createRuntimeState, type RuntimeState } from "./runtime-state";
-import { createNvimSession, type NvimSession } from "./session";
+import {
+  launchWorker,
+  listWorkers,
+  readWorker,
+  type WorkerState,
+} from "./worker-registry";
 
 const config = readServerConfig();
-const sessions = new Set<NvimSession>();
+const browsers = new Set<WebSocket>();
 const SHUTDOWN_TIMEOUT_MS = 4_000;
 let stopping = false;
 let runtimeState: RuntimeState | undefined;
+const transientWorkerDirectory =
+  config.runtimeDirectory === undefined
+    ? mkdtempSync(join(tmpdir(), "browser-nvim-sessions-"))
+    : undefined;
 
 const contentTypes: Readonly<Record<string, string>> = {
   ".css": "text/css; charset=utf-8",
@@ -79,7 +89,8 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       sendJson(response, 403, { error: "forbidden" });
       return;
     }
-    sendJson(response, 200, { status: "ok", sessions: sessions.size });
+    const sessions = config.runtimeDirectory === undefined ? browsers.size : (await activeWorkers()).length;
+    sendJson(response, 200, { status: "ok", sessions });
     return;
   }
 
@@ -88,15 +99,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
       sendJson(response, 404, { error: "not found" });
       return;
     }
-    const diagnostics = await Promise.all(
-      [...sessions].map(async (session) => {
-        try {
-          return await session.diagnostics();
-        } catch {
-          return null;
-        }
-      }),
-    );
+    const diagnostics = await Promise.all((await activeWorkers()).map(workerDiagnostics));
     sendJson(
       response,
       200,
@@ -168,6 +171,18 @@ const webSockets = new WebSocketServer({
 });
 
 server.on("upgrade", (request, socket, head) => {
+  void handleUpgrade(request, socket, head).catch((error: unknown) => {
+    console.error("WebSocket upgrade failed", error);
+    socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+  });
+});
+
+async function handleUpgrade(
+  request: IncomingMessage,
+  socket: import("node:stream").Duplex,
+  head: Buffer,
+): Promise<void> {
   if (stopping) {
     socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
     socket.destroy();
@@ -189,25 +204,113 @@ server.on("upgrade", (request, socket, head) => {
     socket.destroy();
     return;
   }
-  if (sessions.size >= config.maxSessions) {
-    socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+  const requestedSession = url.searchParams.get("session");
+  let worker = requestedSession === null || config.runtimeDirectory === undefined
+    ? undefined
+    : await readWorker(workerRegistryDirectory(), requestedSession);
+  if (requestedSession !== null && worker === undefined) {
+    socket.write("HTTP/1.1 410 Gone\r\nConnection: close\r\n\r\n");
     socket.destroy();
     return;
   }
+  if (worker === undefined) {
+    const workers = await activeWorkers();
+    if (workers.length >= config.maxSessions) {
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    worker = await launchWorker({
+      arguments: config.nvimArguments,
+      cwd: config.workingDirectory,
+      nvim: config.nvimExecutable,
+      registryDirectory: workerRegistryDirectory(),
+      workerArguments: config.workerArguments,
+      workerExecutable: config.workerExecutable,
+    });
+  }
   webSockets.handleUpgrade(request, socket, head, (webSocket) => {
-    webSockets.emit("connection", webSocket, request);
+    browsers.add(webSocket);
+    webSocket.once("close", () => browsers.delete(webSocket));
+    proxySession(webSocket, worker);
   });
-});
+}
 
-webSockets.on("connection", (socket) => {
-  const session = createNvimSession(socket, {
-    executable: config.nvimExecutable,
-    arguments: config.nvimArguments,
-    cwd: config.workingDirectory,
+function workerRegistryDirectory(): string {
+  return config.runtimeDirectory === undefined
+    ? (transientWorkerDirectory as string)
+    : resolve(config.runtimeDirectory, "sessions");
+}
+
+async function activeWorkers(): Promise<readonly WorkerState[]> {
+  return listWorkers(workerRegistryDirectory());
+}
+
+async function workerDiagnostics(worker: WorkerState): Promise<unknown | null> {
+  try {
+    const response = await fetch(`http://${worker.host}:${String(worker.port)}/diagnostics`, {
+      headers: { Authorization: `Bearer ${worker.token}` },
+      signal: AbortSignal.timeout(1_000),
+    });
+    return response.ok ? (await response.json()) : null;
+  } catch {
+    return null;
+  }
+}
+
+function proxySession(browser: WebSocket, worker: WorkerState): void {
+  const upstream = new WebSocket(
+    `ws://${worker.host}:${String(worker.port)}/session`,
+    ["browser-nvim", `browser-nvim.worker.${worker.token}`],
+  );
+  const queued: { readonly data: RawData; readonly binary: boolean }[] = [];
+  let upstreamOpen = false;
+
+  browser.on("message", (data, binary) => {
+    if (upstreamOpen && upstream.readyState === WebSocket.OPEN) {
+      upstream.send(data, { binary });
+    } else {
+      queued.push({ data, binary });
+    }
   });
-  sessions.add(session);
-  void session.closed.finally(() => sessions.delete(session));
-});
+  upstream.once("open", () => {
+    upstreamOpen = true;
+    for (const message of queued.splice(0)) {
+      upstream.send(message.data, { binary: message.binary });
+    }
+  });
+  upstream.on("message", (data, binary) => {
+    if (browser.readyState === WebSocket.OPEN) {
+      browser.send(data, { binary });
+    }
+  });
+  browser.once("close", (code, reason) => {
+    if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
+      closePeer(upstream, code, reason);
+    }
+  });
+  upstream.once("close", (code, reason) => {
+    if (browser.readyState === WebSocket.OPEN) {
+      closePeer(browser, code, reason);
+    }
+  });
+  upstream.once("error", () => {
+    if (browser.readyState === WebSocket.OPEN) {
+      browser.close(1013, "session worker unavailable");
+    }
+  });
+}
+
+function closePeer(socket: WebSocket, code: number, reason: Buffer): void {
+  const transmissible =
+    (code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) ||
+    (code >= 3000 && code <= 4999);
+  if (transmissible) {
+    socket.close(code, reason.toString());
+  } else {
+    socket.terminate();
+  }
+}
 
 async function start(): Promise<void> {
   runtimeState =
@@ -216,7 +319,7 @@ async function start(): Promise<void> {
       : await createRuntimeState(config.runtimeDirectory);
   await new Promise<void>((resolveStart, rejectStart) => {
     server.once("error", rejectStart);
-    server.listen(config.port, config.host, () => {
+    server.listen(runtimeState?.preferredPort ?? config.port, config.host, () => {
       server.off("error", rejectStart);
       resolveStart();
     });
@@ -238,7 +341,10 @@ function shutdown(): void {
   // processes. A misbehaving child must not keep the public listener alive.
   server.close();
   for (const socket of webSockets.clients) {
-    socket.close(1001, "server shutting down");
+    socket.close(
+      config.runtimeDirectory === undefined ? 1001 : 1012,
+      config.runtimeDirectory === undefined ? "server shutting down" : "daemon restarting",
+    );
   }
   webSockets.close();
 
@@ -251,10 +357,7 @@ function shutdown(): void {
     process.exit(1);
   }, SHUTDOWN_TIMEOUT_MS);
 
-  void Promise.allSettled([
-    ...[...sessions].map((session) => session.close()),
-    runtimeState?.close(),
-  ]).then(() => {
+  void Promise.allSettled([runtimeState?.close()]).then(() => {
     clearTimeout(deadline);
     for (const socket of webSockets.clients) {
       socket.terminate();

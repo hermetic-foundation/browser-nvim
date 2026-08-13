@@ -179,4 +179,29 @@ describe("Neovim session internals", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps Neovim alive and accepts a replacement transport during daemon restart", async () => {
+    const fake = createFakeProcess();
+    const first = createFakeSocket();
+    const second = createFakeSocket();
+    const session = new NvimSession(first, {
+      executable: "nvim",
+      arguments: ["--clean"],
+      cwd: "/tmp",
+      persistent: true,
+      sessionId: "0123456789abcdef0123456789abcdef",
+      spawnProcess: () => fake.child,
+    });
+
+    (first as unknown as EventEmitter).emit("close", 1012, Buffer.from("daemon restarting"));
+    expect(fake.stdin.writableEnded).toBe(false);
+    session.reconnect(second);
+    expect(second.send).toHaveBeenCalledWith(
+      JSON.stringify({ type: "starting", protocolVersion: 1 }),
+    );
+
+    const closed = session.close();
+    (fake.child as unknown as EventEmitter).emit("exit", 0, null);
+    await expect(closed).resolves.toMatchObject({ code: 0, requested: true });
+  });
 });

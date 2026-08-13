@@ -95,6 +95,7 @@ function sendReady(socket: FakeWebSocket): void {
     JSON.stringify({
       type: "ready",
       protocolVersion: PROTOCOL_VERSION,
+      sessionId: "0123456789abcdef0123456789abcdef",
       version: { major: 0, minor: 12, patch: 4, prerelease: false },
       uiOptions: ["rgb", "ext_linegrid"],
     }),
@@ -122,6 +123,12 @@ describe("NvimConnection", () => {
     const token = "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678";
     const { protocols } = harness({ columns: 80, rows: 24, token });
     expect(protocols).toEqual(["browser-nvim", `browser-nvim.auth.${token}`]);
+  });
+
+  it("targets an existing session during daemon reconnection", () => {
+    const sessionId = "0123456789abcdef0123456789abcdef";
+    const { url } = harness({ columns: 80, rows: 24, sessionId });
+    expect(url).toBe(`wss://editor.example.test/api/nvim?session=${sessionId}`);
   });
 
   it("dispatches valid server messages synchronously in wire order", () => {

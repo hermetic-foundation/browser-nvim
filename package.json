@@ -12,7 +12,7 @@
     "dev:server": "tsx watch server/index.ts",
     "build": "npm run build:client && npm run build:server && npm run build:launcher",
     "build:client": "vite build",
-    "build:server": "esbuild server/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/server/index.cjs",
+    "build:server": "esbuild server/index.ts server/worker.ts --bundle --platform=node --target=node24 --format=cjs --out-extension:.js=.cjs --outdir=dist/server",
     "build:launcher": "esbuild launcher/index.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/launcher/index.mjs",
     "start": "node dist/server/index.cjs",
     "typecheck": "tsc --noEmit",

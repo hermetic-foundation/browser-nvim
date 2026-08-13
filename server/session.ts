@@ -26,6 +26,8 @@ interface PendingWheelDelta {
 }
 
 export interface NvimSessionOptions {
+  readonly sessionId?: string;
+  readonly persistent?: boolean;
   readonly executable: string;
   readonly arguments: readonly string[];
   readonly cwd: string;
@@ -234,12 +236,14 @@ export class NvimSession {
   public readonly closed: Promise<RpcCloseInfo>;
   public readonly ready: Promise<void>;
 
-  private readonly socket: WebSocket;
+  private socket: WebSocket | null = null;
   private readonly process: ChildProcessWithoutNullStreams;
   private readonly rpc: NvimRpcClient;
   private readonly metadata: Promise<ApiMetadata>;
   private readonly closeGracePeriodMs: number;
   private readonly terminateGracePeriodMs: number;
+  private readonly persistent: boolean;
+  private readonly sessionId: string;
   private resolveReady!: () => void;
   private rejectReady!: (error: Error) => void;
   private operationQueue: Promise<void> = Promise.resolve();
@@ -252,7 +256,8 @@ export class NvimSession {
   private readySettled = false;
 
   public constructor(socket: WebSocket, options: NvimSessionOptions) {
-    this.socket = socket;
+    this.persistent = options.persistent ?? false;
+    this.sessionId = options.sessionId ?? "ephemeral";
     const spawnProcess = options.spawnProcess ?? defaultSpawn;
     this.process = spawnProcess(
       options.executable,
@@ -278,18 +283,18 @@ export class NvimSession {
     });
 
     this.rpc.on("notification", (method, parameters) => this.handleNotification(method, parameters));
-    this.socket.on("message", (data, isBinary) => this.enqueueMessage(data, isBinary));
-    this.socket.once("close", () => {
-      void this.close();
-    });
-    this.socket.once("error", () => {
-      void this.close();
-    });
-
-    this.send({ type: "starting", protocolVersion: PROTOCOL_VERSION });
+    this.bindSocket(socket);
     this.metadata = this.initialize();
     void this.metadata.catch((error: unknown) => this.fail(error));
     void this.closed.then((info) => this.handleClosed(info));
+  }
+
+  public reconnect(socket: WebSocket): void {
+    if (!this.persistent || this.closing || this.rpc.isClosed || this.socket !== null) {
+      socket.close(1013, "session is unavailable");
+      return;
+    }
+    this.bindSocket(socket);
   }
 
   public close(): Promise<RpcCloseInfo> {
@@ -359,7 +364,7 @@ export class NvimSession {
     }
     if (this.queuedClientMessages >= MAX_QUEUED_CLIENT_MESSAGES) {
       this.send({ type: "error", message: "Too many queued client messages", fatal: true });
-      if (this.socket.readyState === WebSocket.OPEN) {
+      if (this.socket?.readyState === WebSocket.OPEN) {
         this.socket.close(1008, "client message queue exceeded");
       }
       void this.close();
@@ -425,9 +430,6 @@ export class NvimSession {
   }
 
   private async attach(columns: number, rows: number): Promise<void> {
-    if (this.attached) {
-      throw new Error("Neovim UI is already attached");
-    }
     const metadata = await this.metadata;
     if (!metadata.uiOptions.includes("ext_linegrid")) {
       throw new Error("This Neovim version does not support ext_linegrid");
@@ -436,6 +438,12 @@ export class NvimSession {
       throw new Error("This Neovim version does not support ext_multigrid");
     }
 
+    if (this.attached) {
+      await this.rpc.request("nvim_ui_detach");
+      this.attached = false;
+      this.gridWindows.clear();
+      this.pendingWheelDelta = null;
+    }
     await this.rpc.request("nvim_ui_attach", [
       columns,
       rows,
@@ -446,6 +454,7 @@ export class NvimSession {
     this.send({
       type: "ready",
       protocolVersion: PROTOCOL_VERSION,
+      sessionId: this.sessionId,
       version: metadata.version,
       uiOptions: metadata.uiOptions,
     });
@@ -535,7 +544,7 @@ export class NvimSession {
       code: info.code,
       signal: info.signal,
     });
-    if (this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
       this.socket.close(info.requested ? 1000 : 1011, info.requested ? "session closed" : "Neovim exited");
     }
   }
@@ -547,21 +556,44 @@ export class NvimSession {
     const failure = error instanceof Error ? error : new Error(String(error));
     this.send({ type: "error", message: failure.message, fatal: true });
     this.rejectReadyOnce(failure);
-    if (this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
       this.socket.close(1011, "Neovim session failed");
     }
     void this.close();
   }
 
   private send(message: ServerMessage): void {
-    if (this.socket.readyState === WebSocket.OPEN) {
-      if (this.socket.bufferedAmount > MAX_WEBSOCKET_BUFFERED_BYTES) {
-        this.socket.close(1013, "browser is not consuming UI updates");
+    const socket = this.socket;
+    if (socket?.readyState === WebSocket.OPEN) {
+      if (socket.bufferedAmount > MAX_WEBSOCKET_BUFFERED_BYTES) {
+        socket.close(1013, "browser is not consuming UI updates");
         void this.close();
         return;
       }
-      this.socket.send(JSON.stringify(message));
+      socket.send(JSON.stringify(message));
     }
+  }
+
+  private bindSocket(socket: WebSocket): void {
+    this.socket = socket;
+    socket.on("message", (data, isBinary) => {
+      if (this.socket === socket) {
+        this.enqueueMessage(data, isBinary);
+      }
+    });
+    socket.once("close", (code) => {
+      if (this.socket !== socket) {
+        return;
+      }
+      this.socket = null;
+      if (!this.persistent || code !== 1012) {
+        void this.close();
+      }
+    });
+    socket.once("error", () => {
+      // The close event determines whether a restart-safe session is retained.
+    });
+    this.send({ type: "starting", protocolVersion: PROTOCOL_VERSION });
   }
 
   private signalProcess(signal: NodeJS.Signals): void {

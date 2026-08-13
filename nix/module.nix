@@ -70,6 +70,7 @@ in {
         Restart = "on-failure";
         RestartSec = "1s";
         UMask = "0077";
+        KillMode = "process";
       };
     };
   };
