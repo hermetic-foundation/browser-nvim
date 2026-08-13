@@ -8,22 +8,6 @@
   </head>
   <body>
     <main id="app" class="app-shell">
-      <header class="app-bar">
-        <h1 class="brand" aria-label="browser.nvim">
-          <span class="brand-mark" aria-hidden="true">N</span>
-          <span class="brand-name">browser<span>.nvim</span></span>
-        </h1>
-        <div class="session-status" id="session-status" data-state="starting" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="status-label">Starting Neovim</span>
-        </div>
-        <div class="session-meta" aria-label="Editor session details">
-          <span id="mode-label">—</span>
-          <span class="meta-divider" aria-hidden="true"></span>
-          <span id="size-label">— × —</span>
-        </div>
-      </header>
-
       <section class="editor-frame" id="editor-frame" aria-label="Neovim editor">
         <canvas id="nvim-grid" data-testid="nvim-grid" aria-hidden="true"></canvas>
         <canvas id="nvim-cursor-layer" data-testid="nvim-cursor-layer" aria-hidden="true"></canvas>
@@ -32,7 +16,6 @@
           data-testid="nvim-input"
           class="input-proxy"
           aria-label="Neovim keyboard input"
-          aria-describedby="input-help"
           aria-controls="screen-reader-grid"
           autocomplete="off"
           autocapitalize="off"
@@ -46,11 +29,6 @@
           <p id="overlay-message">Attaching to Neovim’s UI API…</p>
         </div>
       </section>
-
-      <footer class="app-footer" id="input-help">
-        <span>Click the editor to focus</span>
-        <span class="footer-protocol">ext_multigrid · MessagePack-RPC · no TTY</span>
-      </footer>
     </main>
     <noscript>browser.nvim requires JavaScript.</noscript>
     <script type="module" src="/client/main.ts"></script>

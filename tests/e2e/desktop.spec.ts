@@ -134,7 +134,7 @@ test("desktop flow discovers, authenticates, opens, and creates an editor sessio
     const response = await page.goto(launchedUrl);
     expect(response?.ok()).toBe(true);
     expect(response?.headers()["cache-control"]).toBe("no-store");
-    await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+    await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
     await expect(page).not.toHaveURL(/token=/);
     expect(
       await webSocketStatus(

@@ -30,126 +30,18 @@ textarea {
 }
 
 .app-shell {
-  --chrome-border: #253039;
-  display: grid;
-  grid-template-rows: 48px minmax(0, 1fr) 30px;
   height: 100%;
-  background:
-    radial-gradient(circle at 20% -20%, rgb(45 79 72 / 18%), transparent 34rem),
-    #0b0f12;
-}
-
-.app-bar,
-.app-footer {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  border-color: var(--chrome-border);
-  background: rgb(13 18 22 / 88%);
-  backdrop-filter: blur(18px);
-}
-
-.app-bar {
-  z-index: 2;
-  gap: 1.25rem;
-  padding: 0 1rem;
-  border-bottom: 1px solid var(--chrome-border);
-  box-shadow: 0 1px 16px rgb(0 0 0 / 24%);
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  min-width: max-content;
-  margin: 0;
-  font: inherit;
-}
-
-.brand-mark {
-  display: grid;
-  width: 25px;
-  height: 25px;
-  place-items: center;
-  border: 1px solid #4c7468;
-  border-radius: 6px;
-  color: #b9ead9;
-  background: #15251f;
-  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-  font-size: 0.75rem;
-  font-weight: 700;
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 3%);
-}
-
-.brand-name {
-  color: #e5ebef;
-  font-size: 0.875rem;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-
-.brand-name span {
-  color: #7f928c;
-  font-weight: 500;
-}
-
-.session-status {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-width: 0;
-  color: #84929b;
-  font-size: 0.75rem;
-}
-
-.status-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: #c29a5b;
-  box-shadow: 0 0 0 3px rgb(194 154 91 / 10%);
-}
-
-.session-status[data-state="ready"] .status-dot {
-  background: #6dc8a6;
-  box-shadow: 0 0 0 3px rgb(109 200 166 / 10%);
-}
-
-.session-status[data-state="error"] .status-dot,
-.session-status[data-state="closed"] .status-dot {
-  background: #d06f71;
-  box-shadow: 0 0 0 3px rgb(208 111 113 / 10%);
-}
-
-.session-meta {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-  margin-left: auto;
-  color: #718089;
-  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-  font-size: 0.7rem;
-  font-variant-numeric: tabular-nums;
-  text-transform: uppercase;
-}
-
-.meta-divider {
-  width: 1px;
-  height: 12px;
-  background: #303b43;
+  background: #11161a;
 }
 
 .editor-frame {
   position: relative;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
-  margin: 8px;
   overflow: hidden;
-  border: 1px solid #202a31;
-  border-radius: 8px;
   background: #11161a;
-  box-shadow: 0 16px 45px rgb(0 0 0 / 28%);
 }
 
 #nvim-grid,
@@ -249,19 +141,6 @@ textarea {
   animation: visual-bell 120ms ease-out;
 }
 
-.app-footer {
-  justify-content: space-between;
-  padding: 0 1rem;
-  border-top: 1px solid var(--chrome-border);
-  color: #637079;
-  font-size: 0.68rem;
-}
-
-.footer-protocol {
-  color: #53665f;
-  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
-}
-
 @keyframes rotate {
   to {
     transform: rotate(360deg);
@@ -273,28 +152,6 @@ textarea {
     box-shadow:
       inset 0 0 0 2px rgb(139 211 184 / 65%),
       0 16px 45px rgb(0 0 0 / 28%);
-  }
-}
-
-@media (max-width: 560px) {
-  .app-shell {
-    grid-template-rows: 42px minmax(0, 1fr) 26px;
-  }
-
-  .app-bar {
-    gap: 0.75rem;
-    padding-inline: 0.65rem;
-  }
-
-  .brand-name,
-  .footer-protocol,
-  #status-label {
-    display: none;
-  }
-
-  .editor-frame {
-    margin: 4px;
-    border-radius: 5px;
   }
 }
 

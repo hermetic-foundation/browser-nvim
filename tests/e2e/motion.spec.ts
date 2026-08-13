@@ -69,7 +69,7 @@ async function momentumDiagnostics(canvas: Locator): Promise<MomentumDiagnostics
 
 test("shows perceptible real-time motion for keyboard and wheel scrolling", async ({ page }) => {
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await page.keyboard.press(":");
   await page.keyboard.insertText(
     `enew! | call setline(1, map(range(1, 200), 'printf("line %03d", v:val)'))`,
@@ -132,7 +132,7 @@ test("shows perceptible real-time motion for keyboard and wheel scrolling", asyn
 test("builds bounded momentum, coasts, brakes on reversal, and distinguishes wheel input", async ({ page }, testInfo) => {
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await page.keyboard.press(":");
   await page.keyboard.insertText(
     `enew! | call setline(1, map(range(1, 300), 'printf("momentum line %03d", v:val)'))`,

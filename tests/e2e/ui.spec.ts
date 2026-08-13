@@ -34,6 +34,13 @@ async function activeSessionCount(request: APIRequestContext): Promise<number> {
   return body.sessions;
 }
 
+async function gridDimensions(page: Page): Promise<{ readonly columns: number; readonly rows: number }> {
+  return page.getByTestId("nvim-grid").evaluate((canvas: HTMLCanvasElement) => ({
+    columns: Number(canvas.dataset.gridColumns),
+    rows: Number(canvas.dataset.gridRows),
+  }));
+}
+
 async function populateScrollableBuffer(page: Page): Promise<void> {
   await page.keyboard.press(":");
   await page.keyboard.insertText("enew! | call setline(1, map(range(1, 200), 'printf(\"line %03d\", v:val)'))");
@@ -509,10 +516,10 @@ async function compositeColorBand(page: Page, color: ProbeColor): Promise<ColorB
 test("renders and controls Neovim through the browser UI", async ({ context, page, request }) => {
   await page.goto("/");
 
-  const status = page.locator("#session-status");
+  const status = page.locator("html");
   const input = page.getByTestId("nvim-input");
   const mirror = page.getByTestId("screen-reader-grid");
-  await expect(status).toHaveAttribute("data-state", "ready");
+  await expect(status).toHaveAttribute("data-session-state", "ready");
   await expect(page.locator("#connection-overlay")).toBeHidden();
   await expect.poll(() => mirror.textContent()).toContain("[No Name]");
   await expect(input).toBeFocused();
@@ -526,7 +533,7 @@ test("renders and controls Neovim through the browser UI", async ({ context, pag
 
   await input.focus();
   await page.keyboard.press("i");
-  await expect(page.locator("#mode-label")).toHaveText("INSERT");
+  await expect(page.getByTestId("nvim-grid")).toHaveAttribute("data-mode", "insert");
   await page.keyboard.insertText("Hello from browser λ界");
   await page.keyboard.type("<>");
   await page.keyboard.press("Backspace");
@@ -592,14 +599,10 @@ test("renders and controls Neovim through the browser UI", async ({ context, pag
     )
     .toEqual(["Hello from browser λ界<", "mouse pasted α", "漢", "second line"]);
 
-  const initialSize = await page.locator("#size-label").textContent();
+  const initialSize = await gridDimensions(page);
   await page.setViewportSize({ width: 930, height: 560 });
-  await expect.poll(() => page.locator("#size-label").textContent()).not.toBe(initialSize);
-  const resizedLabel = await page.locator("#size-label").textContent();
-  const match = resizedLabel?.match(/(\d+) × (\d+)/);
-  expect(match).not.toBeNull();
-  const expectedWidth = Number(match?.[1]);
-  const expectedHeight = Number(match?.[2]);
+  await expect.poll(() => gridDimensions(page)).not.toEqual(initialSize);
+  const { columns: expectedWidth, rows: expectedHeight } = await gridDimensions(page);
   await expect
     .poll(async () => {
       const active = (await sessions(request)).find((session) => session.bufferLines.includes("漢"));
@@ -614,7 +617,7 @@ test("renders and controls Neovim through the browser UI", async ({ context, pag
 test("paints both cells of a wide glyph on the canvas", async ({ page }) => {
   await page.goto("/");
   const input = page.getByTestId("nvim-input");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
 
   await page.keyboard.type(":highlight Normal guifg=#ffffff guibg=#000000");
   await page.keyboard.press("Enter");
@@ -663,12 +666,13 @@ test("animates synchronized multigrid lines with deterministic spring frames", a
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
+  const { rows } = await gridDimensions(page);
   await runNvimCommand(page, "highlight ScrollProbe guifg=#00ff00 guibg=#ff00ff", "ScrollProbe");
   await runNvimCommand(
     page,
-    "lua local ns=vim.api.nvim_create_namespace('scroll-probe'); vim.api.nvim_buf_set_extmark(0,ns,29,0,{line_hl_group='ScrollProbe'})",
+    `lua local ns=vim.api.nvim_create_namespace('scroll-probe'); vim.api.nvim_buf_set_extmark(0,ns,${String(rows + 4)},0,{line_hl_group='ScrollProbe'})`,
     "scroll-probe",
   );
   await expect.poll(async () => (await magentaBand(page, "nvim-grid")).count).toBe(0);
@@ -729,11 +733,10 @@ test("starts cursor-follow scrolling before the cursor reaches the window edge",
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
 
-  const size = await page.locator("#size-label").textContent();
-  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  const { rows } = await gridDimensions(page);
   expect(rows).toBeGreaterThan(10);
 
   const scrollLayer = page.getByTestId("nvim-grid");
@@ -756,12 +759,11 @@ test("tiles every interrupted j/k cursor-follow frame", async ({ page }) => {
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
 
   const scrollLayer = page.getByTestId("nvim-grid");
-  const size = await page.locator("#size-label").textContent();
-  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  const { rows } = await gridDimensions(page);
   expect(rows).toBeGreaterThan(10);
   const now = await page.evaluate(() => Date.now());
   await page.clock.pauseAt(now + 1_000);
@@ -809,7 +811,7 @@ test("tiles every interrupted mouse-wheel frame", async ({ page }) => {
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
@@ -858,7 +860,7 @@ test("keeps fractional frames tiled across a Ctrl-E Ctrl-Y reversal", async ({ p
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await page.keyboard.type("100Gzz");
   await page.clock.runFor(1_200);
@@ -903,7 +905,7 @@ test("animates the cursor without duplicating cursorline decorations", async ({ 
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await runNvimCommand(
@@ -1011,7 +1013,7 @@ test("keeps highlighted buffer rows stationary during cursor motion", async ({ p
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await runNvimCommand(page, "highlight StableRow guifg=#ffffff guibg=#3456ef", "guibg=#3456ef");
@@ -1048,7 +1050,7 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1111,10 +1113,10 @@ test("animates synthetic full-repaint cursor scrolling from semantic viewport de
 test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits grid copies", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
-  await page.setViewportSize({ width: 680, height: 580 });
+  await page.setViewportSize({ width: 680, height: 480 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
-  await expect(page.locator("#size-label")).toHaveText(/\d+ × 24/);
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
+  await expect(page.getByTestId("nvim-grid")).toHaveAttribute("data-grid-rows", "24");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1218,9 +1220,9 @@ test("keeps synthetic full-repaint wheel scrolling animated when Neovim omits gr
 test("animates after a multigrid window layout change", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
-  await page.setViewportSize({ width: 680, height: 580 });
+  await page.setViewportSize({ width: 680, height: 480 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1251,7 +1253,7 @@ test("keeps the cursor fixed while scrolling an inactive split", async ({ page }
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1291,7 +1293,7 @@ test("animates wheel scrolling in an inactive configured split", async ({ page }
   await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await runNvimCommand(page, "edit client/line_scroll.ts", "line_scroll.ts");
   await page.keyboard.type("500Gzz");
   await runNvimCommand(page, "set splitright | vsplit", "line_scroll.ts");
@@ -1323,9 +1325,9 @@ test("animates wheel scrolling in an inactive configured split", async ({ page }
 test("animates synthetic semantic scrolling while excluding an overlapping float", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
-  await page.setViewportSize({ width: 680, height: 580 });
+  await page.setViewportSize({ width: 680, height: 480 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1427,7 +1429,7 @@ test("preserves configured scroll momentum while a stationary float mask moves",
   await page.clock.install();
   await page.setViewportSize({ width: 680, height: 580 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1468,9 +1470,9 @@ test("preserves configured scroll momentum while a stationary float mask moves",
 test("animates synthetic semantic scrolling when a visible float is outside the viewport", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
-  await page.setViewportSize({ width: 680, height: 580 });
+  await page.setViewportSize({ width: 680, height: 480 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await configureSyntheticFullRepaintScrolling(page);
   await page.keyboard.type("100Gzz");
@@ -1503,7 +1505,7 @@ test("animates synthetic semantic scrolling when a visible float is outside the 
 test("keeps the cursor synchronized across an interrupted Neovim scroll", async ({ page }) => {
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
   await page.keyboard.type("100G");
   await page.keyboard.type("zz");
@@ -1561,7 +1563,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await page.getByTestId("nvim-input").focus();
   await page.keyboard.press(":");
   await page.keyboard.insertText("edit client/line_scroll.ts");
@@ -1605,8 +1607,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
   const idleCursorLineBands = await cursorLineBandSnapshot(page);
   expect(idleCursorLineBands.count).toBeGreaterThan(0);
-  const size = await page.locator("#size-label").textContent();
-  const rows = Number(size?.match(/× (\d+)/)?.[1]);
+  const { rows } = await gridDimensions(page);
   expect(rows).toBeGreaterThan(10);
   const firstCursorTrace = (await moveUntilSemanticScroll(page, "k", rows)).trace;
   expect(firstCursorTrace.semanticDeltas.length).toBeGreaterThan(0);
@@ -1646,7 +1647,7 @@ test("keeps configured Treesitter context coherent during upward interruptions",
 test("honors reduced motion for real Neovim grid scrolls", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
 
   const scrollLayer = page.getByTestId("nvim-grid");
@@ -1663,7 +1664,7 @@ test("honors reduced motion for real Neovim grid scrolls", async ({ page }) => {
 test("snaps an in-flight scroll on reduced-motion changes and resize", async ({ page }) => {
   await page.clock.install();
   await page.goto("/");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await populateScrollableBuffer(page);
 
   const scrollLayer = page.getByTestId("nvim-grid");

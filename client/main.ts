@@ -31,10 +31,6 @@ const canvas = element("#nvim-grid", HTMLCanvasElement);
 const cursorCanvas = element("#nvim-cursor-layer", HTMLCanvasElement);
 const input = element("#nvim-input", HTMLTextAreaElement);
 const mirror = element("#screen-reader-grid", HTMLPreElement);
-const status = element("#session-status", HTMLElement);
-const statusLabel = element("#status-label", HTMLElement);
-const modeLabel = element("#mode-label", HTMLElement);
-const sizeLabel = element("#size-label", HTMLElement);
 const overlay = element("#connection-overlay", HTMLElement);
 const overlayMessage = element("#overlay-message", HTMLElement);
 const launchToken = consumeLaunchToken(location, history, sessionStorage);
@@ -120,8 +116,8 @@ function publishLineScrollDiagnostics(): void {
 }
 
 function setStatus(state: "starting" | "ready" | "error" | "closed", label: string): void {
-  status.dataset.state = state;
-  statusLabel.textContent = label;
+  document.documentElement.dataset.sessionState = state;
+  document.documentElement.dataset.sessionStatus = label;
 }
 
 function showFailure(message: string): void {
@@ -172,12 +168,7 @@ function publishSnapshot(snapshot: NvimUiSnapshot): void {
   lastPublishedRevision = snapshot.revision;
   mirror.textContent =
     snapshot.placements.size === 0 ? snapshot.primaryText : composedGridText(snapshot);
-  const modeName = snapshot.mode.current?.name ?? snapshot.mode.name ?? "normal";
-  modeLabel.textContent = modeName.toUpperCase();
-  const grid = snapshot.primaryGrid;
-  if (grid !== null) {
-    sizeLabel.textContent = `${String(grid.width)} × ${String(grid.height)}`;
-  }
+  canvas.dataset.mode = snapshot.mode.current?.name ?? snapshot.mode.name ?? "normal";
   canvas.dataset.mouse = snapshot.mouseEnabled ? "enabled" : "disabled";
 
   if (snapshot.visualBellCount > lastVisualBell) {
@@ -220,9 +211,10 @@ function scheduleRender(): void {
 function updateViewport(): GridDimensions {
   const bounds = frame.getBoundingClientRect();
   const dimensions = renderer.updateViewport(bounds.width, bounds.height);
+  canvas.dataset.gridColumns = String(dimensions.columns);
+  canvas.dataset.gridRows = String(dimensions.rows);
   cursorAnimator.resize();
   lineScrollAnimator.snap();
-  sizeLabel.textContent = `${String(dimensions.columns)} × ${String(dimensions.rows)}`;
   scheduleRender();
 
   if (
@@ -497,7 +489,7 @@ async function start(): Promise<void> {
       if (message.fatal) {
         showFailure(message.message);
       } else {
-        statusLabel.textContent = message.message;
+        document.documentElement.dataset.sessionStatus = message.message;
       }
     },
     onExit: (message) => {

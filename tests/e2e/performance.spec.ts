@@ -25,7 +25,7 @@ async function performanceApi(page: Page, action: "reset" | "snapshot"): Promise
 
 test("profiles animation cadence and canvas work", async ({ page }, testInfo) => {
   await page.goto("/?profile");
-  await expect(page.locator("#session-status")).toHaveAttribute("data-state", "ready");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
   await page.keyboard.press(":");
   await page.keyboard.insertText(
     `enew! | call setline(1, map(range(1, 300), 'printf("profile line %03d", v:val)'))`,
