@@ -8,14 +8,19 @@ Neovim API. It is not a terminal emulator and does not allocate a TTY or PTY.
 browser canvas + input
         │ same-origin JSON/WebSocket
         ▼
-Node bridge
+replaceable Node bridge
+        │ private authenticated loopback proxy
+        ▼
+per-session worker
         │ MessagePack-RPC over stdin/stdout pipes
         ▼
 nvim --embed + nvim_ui_attach(ext_linegrid=true)
 ```
 
-Each browser connection owns one embedded Neovim process. Redraw batches are
-applied in protocol order and painted only after Neovim's `flush` event.
+Each browser connection owns one worker and embedded Neovim process. Redraw
+batches are applied in protocol order and painted only after Neovim's `flush`
+event. In desktop-service mode, workers survive a bridge replacement and the
+browser automatically reconnects to the same editor session.
 
 ## Features
 
@@ -30,6 +35,7 @@ applied in protocol order and painted only after Neovim's `flush` event.
 - bounded input queues, WebSocket backpressure, and TERM-to-KILL child cleanup
 - a pinned Nix package, development shell, and checks using Neovim and Chromium
 - browser E2E tests against a real embedded Neovim and the installed Nix package
+- restart-safe desktop sessions across NixOS service and package replacements
 
 The initial UI deliberately uses Neovim's single composited line grid. Neovim
 continues to compose splits, floating windows, messages, and command-line UI
@@ -119,6 +125,15 @@ systemctl --user status browser-nvim.service
 systemctl --user stop browser-nvim.service
 ```
 
+During a NixOS rebuild, systemd may replace the bridge because its Nix store
+path changed. Active Neovim processes remain in private per-session workers.
+The old bridge closes browsers with an explicit restart signal, the replacement
+bridge reuses the private loopback endpoint identity, and each browser
+reattaches to its original worker and requests a fresh full UI redraw. Buffers,
+undo history, modes, and other in-process Neovim state therefore survive the
+replacement. A worker exits immediately when its browser closes normally; a
+disconnected restart worker is bounded by a two-minute reconnect grace period.
+
 `nix run .#launch` exposes the same launcher when the user service is already
 installed. Startup failures are written to stderr and sent through
 `notify-send` when available.
@@ -159,18 +174,23 @@ session environment, then choose Browser Neovim or run `browser-nvim-launch`.
 
 ### Desktop discovery and authentication
 
-Desktop mode binds `127.0.0.1:0`, allowing the kernel to choose an unused port.
+On its first start, desktop mode binds `127.0.0.1:0`, allowing the kernel to
+choose an unused port. Later daemon generations reuse that private endpoint so
+an already-open browser can reconnect after a service replacement.
 The service creates `$XDG_RUNTIME_DIR/browser-nvim` with mode `0700`, holds an
 exclusive process lock, and atomically publishes a mode-`0600` `endpoint.json`.
 The launcher rejects malformed, oversized, wrong-owner, stale-process, or
 unhealthy endpoint state before opening anything.
 
-The launch URL carries a random 256-bit token only in its fragment. The client
+The launch URL carries a random 256-bit endpoint token only in its fragment. The client
 immediately removes that fragment from browser history, keeps the token in
 session storage, and authenticates the WebSocket through a subprotocol header.
-The health probe additionally requires a per-startup nonce. Same-origin checks,
-the private runtime directory, an ephemeral loopback listener, and the session
-limit remain enforced independently.
+The endpoint token and port persist only in a mode-`0600` identity file under
+the mode-`0700` runtime directory so existing pages can survive replacement;
+the health probe additionally requires a new per-startup nonce. Each worker has
+an independent random token and mode-`0600` registry record. Same-origin checks,
+loopback-only listeners, private ownership and mode validation, live-PID checks,
+and the session limit remain enforced independently.
 
 ## Develop and verify
 

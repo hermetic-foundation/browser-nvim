@@ -78,6 +78,12 @@ let activePointer: { readonly id: number; readonly button: "left" | "middle" | "
 let lastVisualBell = 0;
 let lastPublishedRevision = -1;
 let lastInputTransform = "";
+let sessionId: string | undefined;
+let reconnectDeadline: number | undefined;
+let reconnectTimer: number | undefined;
+let sessionEnded = false;
+let unloading = false;
+const RECONNECT_TIMEOUT_MS = 120_000;
 
 function publishLineScrollDiagnostics(): void {
   const diagnostics = lineScrollAnimator.diagnostics();
@@ -454,12 +460,24 @@ async function start(): Promise<void> {
     return;
   }
 
-  connection = connectNvim({
-    columns: initialSize.columns,
-    rows: initialSize.rows,
+  connection = openConnection(initialSize, false);
+}
+
+function openConnection(
+  dimensions: GridDimensions,
+  reconnecting: boolean,
+): NvimConnection {
+  return connectNvim({
+    columns: dimensions.columns,
+    rows: dimensions.rows,
     ...(launchToken === undefined ? {} : { token: launchToken }),
-    onStarting: () => setStatus("starting", "Attaching to Neovim"),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    onStarting: () =>
+      setStatus("starting", reconnecting ? "Reattaching to Neovim" : "Attaching to Neovim"),
     onReady: (message) => {
+      sessionId = message.sessionId;
+      reconnectDeadline = undefined;
+      document.documentElement.dataset.sessionId = message.sessionId;
       setStatus("ready", `Neovim ${String(message.version.major)}.${String(message.version.minor)}.${String(message.version.patch)}`);
       overlay.hidden = true;
       updateViewport();
@@ -487,12 +505,15 @@ async function start(): Promise<void> {
     },
     onError: (message) => {
       if (message.fatal) {
-        showFailure(message.message);
+        if (reconnectDeadline === undefined) {
+          showFailure(message.message);
+        }
       } else {
         document.documentElement.dataset.sessionStatus = message.message;
       }
     },
     onExit: (message) => {
+      sessionEnded = true;
       redrawBatcher.reset();
       lineScrollAnimator.reset();
       cursorAnimator.cancel();
@@ -501,7 +522,39 @@ async function start(): Promise<void> {
       overlay.hidden = false;
       overlayMessage.textContent = "The Neovim session has ended. Reload to start another session.";
     },
+    onClose: (event) => {
+      if (unloading || sessionEnded) {
+        return;
+      }
+      if (event.code === 1012 && sessionId !== undefined) {
+        reconnectDeadline = Date.now() + RECONNECT_TIMEOUT_MS;
+      }
+      if (reconnectDeadline !== undefined) {
+        scheduleReconnect();
+      }
+    },
   });
+}
+
+function scheduleReconnect(): void {
+  if (reconnectTimer !== undefined || reconnectDeadline === undefined) {
+    return;
+  }
+  if (Date.now() >= reconnectDeadline) {
+    reconnectDeadline = undefined;
+    showFailure("Neovim did not become available after the daemon restart.");
+    return;
+  }
+  setStatus("starting", "Reconnecting after daemon restart");
+  overlay.dataset.state = "starting";
+  overlay.hidden = false;
+  overlayMessage.textContent = "Reconnecting to the preserved Neovim session…";
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = undefined;
+    redrawBatcher.reset();
+    lineScrollAnimator.snap();
+    connection = openConnection(updateViewport(), true);
+  }, 100);
 }
 
 void start().catch((error: unknown) => showFailure(error instanceof Error ? error.message : String(error)));
@@ -522,6 +575,10 @@ if (performanceMonitor.enabled) {
 }
 
 window.addEventListener("beforeunload", () => {
+  unloading = true;
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer);
+  }
   resizeObserver.disconnect();
   cursorAnimator.destroy();
   connection?.close();

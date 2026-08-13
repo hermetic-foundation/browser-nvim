@@ -28,16 +28,35 @@ function launcherInvocation(): { readonly command: string; readonly args: readon
     : { command: join(dirname(packaged), "browser-nvim-launch"), args: [] };
 }
 
-async function waitForEndpoint(path: string): Promise<Endpoint> {
+async function waitForEndpoint(path: string, expectedPid?: number): Promise<Endpoint> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {
-      return JSON.parse(await readFile(path, "utf8")) as Endpoint;
+      const endpoint = JSON.parse(await readFile(path, "utf8")) as Endpoint;
+      if (expectedPid === undefined || endpoint.pid === expectedPid) {
+        return endpoint;
+      }
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
   throw new Error("Timed out waiting for browser-nvim endpoint discovery");
+}
+
+function startServer(runtimeDirectory: string, maxSessions = 1): ChildProcess {
+  const invocation = serverInvocation();
+  return spawn(invocation.command, invocation.args, {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      BROWSER_NVIM_ARGS_JSON: '["--clean","-n","-i","NONE"]',
+      BROWSER_NVIM_HOST: "127.0.0.1",
+      BROWSER_NVIM_MAX_SESSIONS: String(maxSessions),
+      BROWSER_NVIM_PORT: "0",
+      BROWSER_NVIM_RUNTIME_DIR: runtimeDirectory,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 async function stop(child: ChildProcess): Promise<void> {
@@ -69,19 +88,7 @@ test("desktop flow discovers, authenticates, opens, and creates an editor sessio
   const root = await mkdtemp(join(tmpdir(), "browser-nvim-desktop-e2e-"));
   const runtimeDirectory = join(root, "runtime", "browser-nvim");
   const endpointPath = join(runtimeDirectory, "endpoint.json");
-  const invocation = serverInvocation();
-  const child = spawn(invocation.command, invocation.args, {
-    cwd: process.cwd(),
-    env: {
-      ...process.env,
-      BROWSER_NVIM_ARGS_JSON: '["--clean","-n","-i","NONE"]',
-      BROWSER_NVIM_HOST: "127.0.0.1",
-      BROWSER_NVIM_MAX_SESSIONS: "1",
-      BROWSER_NVIM_PORT: "0",
-      BROWSER_NVIM_RUNTIME_DIR: runtimeDirectory,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const child = startServer(runtimeDirectory);
   let output = "";
   child.stdout?.on("data", (chunk) => (output += String(chunk)));
   child.stderr?.on("data", (chunk) => (output += String(chunk)));
@@ -152,4 +159,97 @@ test("desktop flow discovers, authenticates, opens, and creates an editor sessio
   }
 
   await expect(stat(endpointPath)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("preserves and reconnects all editor sessions across daemon replacement", async ({ context, page }) => {
+  const root = await mkdtemp(join(tmpdir(), "browser-nvim-restart-e2e-"));
+  const runtimeDirectory = join(root, "runtime", "browser-nvim");
+  const endpointPath = join(runtimeDirectory, "endpoint.json");
+  const secondPage = await context.newPage();
+  let daemon = startServer(runtimeDirectory, 2);
+  const sessions: {
+    readonly page: typeof page;
+    readonly text: string;
+    sessionId: string | undefined;
+    workerPid: number | undefined;
+    workerPath: string | undefined;
+  }[] = [
+    {
+      page,
+      text: "FIRST_SURVIVES_DAEMON_RESTART",
+      sessionId: undefined,
+      workerPid: undefined,
+      workerPath: undefined,
+    },
+    {
+      page: secondPage,
+      text: "SECOND_SURVIVES_DAEMON_RESTART",
+      sessionId: undefined,
+      workerPid: undefined,
+      workerPath: undefined,
+    },
+  ];
+
+  try {
+    const firstEndpoint = await waitForEndpoint(endpointPath, daemon.pid);
+    const origin = `http://${firstEndpoint.host}:${String(firstEndpoint.port)}`;
+    for (const editor of sessions) {
+      await editor.page.goto(`${origin}/#token=${firstEndpoint.token}`);
+      await expect(editor.page.locator("html")).toHaveAttribute("data-session-state", "ready");
+      editor.sessionId = (await editor.page.locator("html").getAttribute("data-session-id")) ?? undefined;
+      expect(editor.sessionId).toMatch(/^[a-f0-9]{32}$/);
+      await editor.page.getByTestId("nvim-input").focus();
+      await editor.page.keyboard.type(`i${editor.text}`);
+      await editor.page.keyboard.press("Escape");
+      await expect(editor.page.getByTestId("screen-reader-grid")).toContainText(editor.text);
+      editor.workerPath = join(runtimeDirectory, "sessions", editor.sessionId as string, "worker.json");
+      const worker = JSON.parse(await readFile(editor.workerPath, "utf8")) as {
+        readonly host: string;
+        readonly pid: number;
+        readonly port: number;
+      };
+      editor.workerPid = worker.pid;
+      expect((await fetch(`http://${worker.host}:${String(worker.port)}/diagnostics`)).status).toBe(403);
+    }
+    expect(sessions[0]?.sessionId).not.toBe(sessions[1]?.sessionId);
+    const firstDaemonPid = daemon.pid;
+    await stop(daemon);
+    await expect.poll(async () => stat(endpointPath).then(() => true, () => false)).toBe(false);
+    for (const editor of sessions) {
+      await expect(editor.page.locator("html")).toHaveAttribute("data-session-state", "starting");
+    }
+
+    daemon = startServer(runtimeDirectory, 2);
+    const secondEndpoint = await waitForEndpoint(endpointPath, daemon.pid);
+    expect(daemon.pid).not.toBe(firstDaemonPid);
+    expect(secondEndpoint.port).toBe(firstEndpoint.port);
+    expect(secondEndpoint.token).toBe(firstEndpoint.token);
+    for (const editor of sessions) {
+      await expect(editor.page.locator("html")).toHaveAttribute("data-session-state", "ready", {
+        timeout: 15_000,
+      });
+      await expect(editor.page.locator("html")).toHaveAttribute("data-session-id", editor.sessionId as string);
+      await expect(editor.page.getByTestId("screen-reader-grid")).toContainText(editor.text);
+      const workerAfter = JSON.parse(await readFile(editor.workerPath as string, "utf8")) as {
+        readonly pid: number;
+      };
+      expect(workerAfter.pid).toBe(editor.workerPid);
+    }
+
+    await page.getByTestId("nvim-input").focus();
+    await page.keyboard.press("A");
+    await page.keyboard.type("_AND_RECONNECTS");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("screen-reader-grid")).toContainText(
+      "FIRST_SURVIVES_DAEMON_RESTART_AND_RECONNECTS",
+    );
+
+    for (const editor of sessions) {
+      await editor.page.close();
+      await expect.poll(async () => stat(editor.workerPath as string).then(() => true, () => false)).toBe(false);
+    }
+  } finally {
+    await Promise.all(sessions.map(async (editor) => editor.page.close().catch(() => undefined)));
+    await stop(daemon);
+  }
 });
