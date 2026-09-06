@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { parseEndpointState, type EndpointState } from "../server/runtime-state";
+import { windowUrl } from "../shared/window-url";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -30,7 +31,7 @@ function processExists(pid: number): boolean {
 }
 
 export function endpointUrl(endpoint: EndpointState): string {
-  return `http://${endpoint.host}:${String(endpoint.port)}/#token=${encodeURIComponent(endpoint.token)}`;
+  return windowUrl(`http://${endpoint.host}:${String(endpoint.port)}/#token=${encodeURIComponent(endpoint.token)}`);
 }
 
 export async function readPrivateEndpoint(path: string): Promise<EndpointState | undefined> {

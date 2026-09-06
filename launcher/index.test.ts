@@ -6,7 +6,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { EndpointState } from "../server/runtime-state";
 import {
-  endpointUrl,
   launchBrowserNvim,
   readPrivateEndpoint,
   type LauncherDependencies,
@@ -40,7 +39,12 @@ describe("desktop launcher", () => {
     await launchBrowserNvim(dependencies);
 
     expect(dependencies.startService).toHaveBeenCalledTimes(2);
-    expect(opened).toEqual([endpointUrl(endpoint), endpointUrl(endpoint)]);
+    expect(new Set(opened).size).toBe(2);
+    for (const address of opened) {
+      const url = new URL(address);
+      expect(url.hostname).toMatch(/^browser-nvim-[a-f0-9]{32}\.localhost$/);
+      expect(url.hash).toBe(`#token=${endpoint.token}`);
+    }
   });
 
   it("waits through stale and unhealthy discovery state", async () => {
@@ -66,7 +70,7 @@ describe("desktop launcher", () => {
       now: () => now,
     });
     expect(readEndpoint).toHaveBeenCalledTimes(3);
-    expect(open).toHaveBeenCalledWith(endpointUrl(endpoint));
+    expect(open).toHaveBeenCalledWith(expect.stringMatching(/^http:\/\/browser-nvim-[a-f0-9]{32}\.localhost:49152\/#token=/));
   });
 
   it("rejects endpoint files readable by another user", async () => {

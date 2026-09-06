@@ -136,7 +136,8 @@ test("desktop flow discovers, authenticates, opens, and creates an editor sessio
     );
     expect(launcherExit).toBe(0);
     const launchedUrl = await readFile(capturePath, "utf8");
-    expect(launchedUrl).toBe(`${origin}/#token=${endpoint.token}`);
+    expect(new URL(launchedUrl).hostname).toMatch(/^browser-nvim-[a-f0-9]{32}\.localhost$/);
+    expect(new URL(launchedUrl).hash).toBe(`#token=${endpoint.token}`);
 
     const response = await page.goto(launchedUrl);
     expect(response?.ok()).toBe(true);

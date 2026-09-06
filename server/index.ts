@@ -8,6 +8,7 @@ import { extname, join, resolve, sep } from "node:path";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { APP_NAME } from "../shared/constants";
+import { windowUrl } from "../shared/window-url";
 import { readPreferences } from "./preferences";
 import { MAX_TEXT_BYTES } from "../shared/protocol";
 import { isAllowedWebSocketOrigin, readServerConfig } from "./config";
@@ -335,7 +336,7 @@ async function start(): Promise<void> {
   if (runtimeState !== undefined) {
     await runtimeState.publish(address.port);
   }
-  console.log(`${APP_NAME} listening on http://${config.host}:${String(address.port)}`);
+  console.log(`${APP_NAME} listening on ${windowUrl(`http://${config.host}:${String(address.port)}/`)}`);
 }
 
 function shutdown(): void {

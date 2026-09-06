@@ -143,6 +143,15 @@ The server accepts these optional environment variables:
 
 ## Desktop launcher
 
+Desktop launches use a fresh `browser-nvim-<id>.localhost` hostname for each
+window. Chromium/Helium store native zoom by hostname (not port), so these
+addresses isolate zoom from other editor windows, browser-tty, and other local
+apps. `.localhost` resolves to loopback in the browser; the daemon still binds
+only its configured address. Authentication and restart-safe sessions are unchanged.
+Reloading a window keeps its hostname and zoom. Use the launcher for each new
+window: duplicating an existing URL deliberately shares its site's zoom.
+Old `127.0.0.1` URLs still work, but retain the browser's shared-host zoom behavior.
+
 Install the flake package, refresh the user service catalog, and launch an
 editor window:
 
