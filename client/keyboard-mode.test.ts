@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SHORTCUT, shortcutForEvent, validShortcut } from "./keyboard-mode";
+import { DEFAULT_SHORTCUT, shortcutForEvent } from "./keyboard-mode";
+import { isShortcut } from "../shared/preferences";
 import type { KeyboardEventLike } from "./input";
 
 const event: KeyboardEventLike = {
@@ -21,11 +22,11 @@ describe("keyboard mode shortcuts", () => {
     expect(shortcutForEvent({ ...event, ctrlKey: false })).toBeNull();
   });
 
-  it.each([null, "", "Space", "Shift+Y", "Ctrl+Ctrl+A", "Ctrl+F99"])("falls back safely for %s", (value) => {
-    expect(validShortcut(value)).toBe(DEFAULT_SHORTCUT);
+  it.each([null, "", "Space", "Shift+Y", "Ctrl+Ctrl+A", "Ctrl+F99"])("rejects %s", (value) => {
+    expect(isShortcut(value)).toBe(false);
   });
 
-  it.each(["Ctrl+Alt+Y", "Meta+F12", "Shift+Meta+Space", "Alt+Shift+X"])("restores %s", (value) => {
-    expect(validShortcut(value)).toBe(value);
+  it.each(["Ctrl+Alt+Y", "Meta+F12", "Shift+Meta+Space", "Alt+Shift+X"])("accepts %s", (value) => {
+    expect(isShortcut(value)).toBe(true);
   });
 });

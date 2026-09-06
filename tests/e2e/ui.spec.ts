@@ -547,8 +547,12 @@ test("renders and controls Neovim through the browser UI", async ({ context, pag
   await page.keyboard.press("o");
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://127.0.0.1:4173" });
   await page.evaluate(() => navigator.clipboard.writeText("pasted α\nsecond line"));
-  await page.locator("#keyboard-indicator").click();
-  await page.getByRole("button", { name: "Paste into Neovim" }).click();
+  // Exercise the native paste-event path independently of browser-specific menu shortcuts.
+  await input.evaluate(async (target) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", await navigator.clipboard.readText());
+    target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  });
   await expect(mirror).toContainText("second line");
   await page.keyboard.press("Escape");
 

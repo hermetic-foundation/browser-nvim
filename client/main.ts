@@ -3,7 +3,8 @@ import "./style.css";
 import { consumeLaunchToken } from "./auth";
 import { connectNvim, type NvimConnection } from "./connection";
 import { CanvasCursorPositioner } from "./cursor";
-import { DEFAULT_SHORTCUT, SHORTCUT_STORAGE_KEY, shortcutForEvent, validShortcut } from "./keyboard-mode";
+import { DEFAULT_SHORTCUT, shortcutForEvent } from "./keyboard-mode";
+import { parsePreferences } from "../shared/preferences";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import { composedGridText, gridPointFromScreen, resolveGridLayouts, screenGridPoint } from "./layout";
 import { LineScrollAnimator } from "./line_scroll";
@@ -34,18 +35,8 @@ const mirror = element("#screen-reader-grid", HTMLPreElement);
 const overlay = element("#connection-overlay", HTMLElement);
 const overlayMessage = element("#overlay-message", HTMLElement);
 const launchToken = consumeLaunchToken(location, history, sessionStorage);
-const keyboardControls = element("#keyboard-controls", HTMLDetailsElement);
-const keyboardIndicator = element("#keyboard-indicator", HTMLElement);
-const keyboardToggle = element("#keyboard-toggle", HTMLButtonElement);
-const keyboardShortcut = element("#keyboard-shortcut", HTMLInputElement);
-const keyboardFeedback = element("#keyboard-feedback", HTMLElement);
 let browserKeys = false;
 let toggleShortcut = DEFAULT_SHORTCUT;
-try {
-  toggleShortcut = validShortcut(localStorage.getItem(SHORTCUT_STORAGE_KEY));
-} catch {
-  // Storage can be unavailable in restricted browsing contexts.
-}
 
 const gridState = new NvimGridState();
 const redrawBatcher = new FlushedRedrawBatcher();
@@ -259,11 +250,6 @@ function focusEditor(): void {
 
 function publishKeyboardMode(): void {
   document.documentElement.dataset.keyboardMode = browserKeys ? "browser" : "neovim";
-  keyboardIndicator.textContent = browserKeys ? "Browser keys enabled" : "Neovim keys";
-  keyboardIndicator.title = `Toggle with ${toggleShortcut}`;
-  keyboardToggle.textContent = browserKeys ? "Return keys to Neovim" : "Enable browser keys";
-  keyboardToggle.setAttribute("aria-pressed", String(browserKeys));
-  keyboardShortcut.value = toggleShortcut;
 }
 
 function toggleKeyboardMode(): void {
@@ -271,46 +257,14 @@ function toggleKeyboardMode(): void {
   composition.reset();
   input.value = "";
   input.readOnly = browserKeys;
-  keyboardControls.open = false;
   publishKeyboardMode();
   if (browserKeys) {
     input.blur();
-    keyboardIndicator.focus({ preventScroll: true });
   } else {
     focusEditor();
   }
 }
 
-function saveShortcut(shortcut: string): void {
-  toggleShortcut = shortcut;
-  try {
-    localStorage.setItem(SHORTCUT_STORAGE_KEY, shortcut);
-    keyboardFeedback.textContent = "Shortcut saved.";
-  } catch {
-    keyboardFeedback.textContent = "Shortcut changed for this page; browser storage is unavailable.";
-  }
-  publishKeyboardMode();
-}
-
-keyboardToggle.addEventListener("click", toggleKeyboardMode);
-keyboardShortcut.addEventListener("keydown", (event) => {
-  if (event.key === "Tab" || event.key === "Escape") return;
-  event.preventDefault();
-  event.stopPropagation();
-  if (event.repeat) return;
-  const shortcut = shortcutForEvent(event);
-  if (shortcut !== null) saveShortcut(shortcut);
-});
-element("#keyboard-reset", HTMLButtonElement).addEventListener("click", () => saveShortcut(DEFAULT_SHORTCUT));
-element("#keyboard-paste", HTMLButtonElement).addEventListener("click", () => {
-  void navigator.clipboard.readText().then((text) => {
-    sendWhenReady((active) => active.paste(text));
-    keyboardControls.open = false;
-    focusEditor();
-  }).catch(() => {
-    keyboardFeedback.textContent = "Clipboard access was denied. Allow clipboard access in your browser and try again.";
-  });
-});
 publishKeyboardMode();
 
 function mouseGridPoint(clientX: number, clientY: number): { grid: number; row: number; column: number } {
@@ -434,14 +388,13 @@ canvas.addEventListener("contextmenu", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
-  if (event.target === keyboardShortcut) return;
   if (shortcutForEvent(event) === toggleShortcut && !composition.isComposing) {
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!event.repeat) toggleKeyboardMode();
     return;
   }
-  if (browserKeys || (event.target instanceof Node && keyboardControls.contains(event.target))) return;
+  if (browserKeys) return;
   const keys = composition.keydown(event);
   if (keys !== null) {
     const direction = keyboardVerticalScrollDirection(event);
@@ -538,6 +491,9 @@ async function start(): Promise<void> {
     return;
   }
 
+  const response = await fetch("/api/config", { cache: "no-store" });
+  if (!response.ok) throw new Error("Unable to load browser-nvim configuration");
+  toggleShortcut = parsePreferences(await response.json()).keyboard.passthroughKey;
   connection = openConnection(initialSize, false);
 }
 

@@ -40,8 +40,8 @@ browser automatically reconnects to the same editor session.
 The initial UI deliberately uses Neovim's single composited line grid. Neovim
 continues to compose splits, floating windows, messages, and command-line UI
 into that grid. Externalized popup-menu or message widgets and browser
-clipboard-provider synchronization are not implemented yet. Use **Paste into
-Neovim** in the keyboard menu for browser clipboard paste.
+clipboard-provider synchronization are not implemented yet. Native browser paste
+events are forwarded to Neovim while editing; Ctrl-V itself goes to Neovim.
 
 The editor starts in **Neovim keys** mode: keyboard shortcuts delivered to the
 page go to Neovim, including Ctrl-V for visual-block mode. **Ctrl+Shift+Space**
@@ -49,11 +49,34 @@ toggles **Browser keys enabled**, releasing keyboard events to the browser
 without sending typing, paste, or IME input to Neovim. Press the toggle again
 to resume editing. Holding it does not repeatedly switch modes.
 
-The small keyboard menu in the upper-right corner provides a clickable mode
-toggle and a shortcut recorder. Focus **Toggle shortcut** and press a modified
-letter, number, Space, or function key to change the reserved combination.
-The shortcut is saved in this browser for the current origin; every new page
-starts in Neovim mode. Menu controls remain keyboard-accessible in either mode.
+There is no floating keyboard menu or mode indicator. Configure the toggle in
+`$XDG_CONFIG_HOME/browser-nvim/config.json` (default
+`~/.config/browser-nvim/config.json`):
+
+```json
+{
+  "keyboard": {
+    "passthroughKey": "Ctrl+Shift+Space"
+  }
+}
+```
+
+Use modifiers in order `Ctrl`, `Alt`, `Shift`, `Meta`, separated by `+`, followed
+by an uppercase letter, digit, `Space`, or `F1`–`F24`. At least one of `Ctrl`,
+`Alt`, or `Meta` is required. Choose a combination your browser and OS deliver
+to the page, for example `Ctrl+Alt+Y`.
+
+The daemon reads this file at startup, including when launched by the desktop
+entry or NixOS user service. Restart the daemon and reload the browser page
+after changes. Missing files use defaults; invalid JSON, unknown options, and
+invalid shortcuts report an error naming the file. Old localStorage shortcuts
+are ignored; every page starts in Neovim mode.
+
+Following the [XDG Base Directory specification](https://specifications.freedesktop.org/basedir/latest/),
+relative XDG paths are ignored. If no user file exists, the first available
+`browser-nvim/config.json` in `$XDG_CONFIG_DIRS` (default `/etc/xdg`) is used.
+Files are not merged. The HTTP configuration endpoint exposes only validated
+frontend preferences, never daemon environment variables or filesystem paths.
 
 Browser and OS shortcuts that never reach a webpage cannot be captured. If a
 browser shortcut moves focus to the address bar or another tab, return focus to

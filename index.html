@@ -24,18 +24,6 @@
           rows="1"
         ></textarea>
         <pre id="screen-reader-grid" data-testid="screen-reader-grid" class="screen-reader-grid" aria-label="Neovim screen contents"></pre>
-        <details id="keyboard-controls" class="keyboard-controls">
-          <summary id="keyboard-indicator">Neovim keys</summary>
-          <div class="keyboard-menu">
-            <button id="keyboard-toggle" type="button">Enable browser keys</button>
-            <label for="keyboard-shortcut">Toggle shortcut</label>
-            <input id="keyboard-shortcut" readonly aria-describedby="keyboard-help" />
-            <p id="keyboard-help">Focus the field and press Ctrl, Alt, or Meta with a letter, number, Space, or function key.</p>
-            <button id="keyboard-reset" type="button">Reset shortcut</button>
-            <button id="keyboard-paste" type="button">Paste into Neovim</button>
-            <p id="keyboard-feedback" role="status"></p>
-          </div>
-        </details>
         <div class="connection-overlay" id="connection-overlay">
           <span class="loading-glyph" aria-hidden="true"></span>
           <p id="overlay-message">Attaching to Neovim’s UI API…</p>
