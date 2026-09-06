@@ -325,6 +325,7 @@ export class CanvasGridRenderer {
   private viewportWidth = 1;
   private viewportHeight = 1;
   private pixelRatio = 1;
+  private lineHeight = LINE_HEIGHT;
   private columns = MIN_GRID_COLUMNS;
   private rows = MIN_GRID_ROWS;
   private focused = true;
@@ -360,7 +361,7 @@ export class CanvasGridRenderer {
       columns: this.columns,
       rows: this.rows,
       cellWidth: this.cellWidth,
-      lineHeight: LINE_HEIGHT,
+      lineHeight: this.lineHeight,
       pixelRatio: this.pixelRatio,
       viewportWidth: this.viewportWidth,
       viewportHeight: this.viewportHeight,
@@ -378,10 +379,13 @@ export class CanvasGridRenderer {
   public updateViewport(width: number, height: number, pixelRatio = window.devicePixelRatio || 1): GridDimensions {
     const viewportWidth = Math.max(1, width);
     const viewportHeight = Math.max(1, height);
-    const resolvedPixelRatio = Math.max(1, pixelRatio);
+    const resolvedPixelRatio = Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
 
     this.context.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
-    const cellWidth = Math.max(1, this.context.measureText("M").width);
+    // Grid boundaries must land on device pixels, including fractional zoom
+    // and display scaling. Otherwise atlas copies resample text a second time.
+    const cellWidth = Math.max(1, Math.round(this.context.measureText("M").width * resolvedPixelRatio)) / resolvedPixelRatio;
+    this.lineHeight = Math.max(1, Math.round(LINE_HEIGHT * resolvedPixelRatio)) / resolvedPixelRatio;
     if (
       viewportWidth !== this.viewportWidth ||
       viewportHeight !== this.viewportHeight ||
@@ -395,12 +399,13 @@ export class CanvasGridRenderer {
     this.viewportHeight = viewportHeight;
     this.pixelRatio = resolvedPixelRatio;
     this.cellWidth = cellWidth;
-    const dimensions = clampGridDimensions(viewportWidth / cellWidth, viewportHeight / LINE_HEIGHT);
+    const dimensions = clampGridDimensions(viewportWidth / cellWidth, viewportHeight / this.lineHeight);
     this.columns = dimensions.columns;
     this.rows = dimensions.rows;
 
-    const backingWidth = Math.max(1, Math.ceil(this.viewportWidth * this.pixelRatio));
-    const backingHeight = Math.max(1, Math.ceil(this.viewportHeight * this.pixelRatio));
+    // ceil can turn a floating-point 1280.00001 into 1281, stretching every glyph.
+    const backingWidth = Math.max(1, Math.round(this.viewportWidth * this.pixelRatio));
+    const backingHeight = Math.max(1, Math.round(this.viewportHeight * this.pixelRatio));
     if (this.canvas.width !== backingWidth || this.canvas.height !== backingHeight) {
       this.canvas.width = backingWidth;
       this.canvas.height = backingHeight;
@@ -430,7 +435,7 @@ export class CanvasGridRenderer {
   public pointFromClient(clientX: number, clientY: number): GridPoint {
     const bounds = this.canvas.getBoundingClientRect();
     const column = Math.floor((clientX - bounds.left) / this.cellWidth);
-    const row = Math.floor((clientY - bounds.top) / LINE_HEIGHT);
+    const row = Math.floor((clientY - bounds.top) / this.lineHeight);
     return {
       column: Math.max(0, Math.min(this.columns - 1, column)),
       row: Math.max(0, Math.min(this.rows - 1, row)),
@@ -485,7 +490,7 @@ export class CanvasGridRenderer {
         const baseRegions = animatedView === undefined ? [fullRegion] : stationaryGridRegions(layout);
         const regions = visibleGridRegions(layout, layoutIndex, layouts, baseRegions);
         context.save();
-        context.translate(layout.column * this.cellWidth, layout.row * LINE_HEIGHT);
+        context.translate(layout.column * this.cellWidth, layout.row * this.lineHeight);
         for (const region of regions) {
           this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
         }
@@ -517,7 +522,7 @@ export class CanvasGridRenderer {
       this.columns = grid.width;
       this.rows = grid.height;
       context.beginPath();
-      context.rect(0, 0, Math.min(this.viewportWidth, grid.width * this.cellWidth), Math.min(this.viewportHeight, grid.height * LINE_HEIGHT));
+      context.rect(0, 0, Math.min(this.viewportWidth, grid.width * this.cellWidth), Math.min(this.viewportHeight, grid.height * this.lineHeight));
       context.clip();
       const regions = fullRender
         ? [{ top: 0, bottom: grid.height, left: 0, right: grid.width }]
@@ -548,7 +553,7 @@ export class CanvasGridRenderer {
             snapshot.cursor.column,
           );
     this.canvas.dataset.cursorRow = String(cursorPoint?.row ?? -1);
-    this.canvas.dataset.physicalLineHeight = String(LINE_HEIGHT * this.pixelRatio);
+    this.canvas.dataset.physicalLineHeight = String(this.lineHeight * this.pixelRatio);
     this.renderCursorLayer(state, snapshot, layouts, defaultForeground, defaultBackground);
     if (this.activeFrameStats !== null) {
       this.latestFrameStats = { ...this.activeFrameStats };
@@ -561,9 +566,9 @@ export class CanvasGridRenderer {
     context.beginPath();
     context.rect(
       region.left * this.cellWidth,
-      region.top * LINE_HEIGHT,
+      region.top * this.lineHeight,
       (region.right - region.left) * this.cellWidth,
-      (region.bottom - region.top) * LINE_HEIGHT,
+      (region.bottom - region.top) * this.lineHeight,
     );
     context.clip();
   }
@@ -640,15 +645,15 @@ export class CanvasGridRenderer {
     }
     const fractionalRows = Math.floor(view.position) - view.position;
     const fractionalPixels =
-      Math.round(fractionalRows * LINE_HEIGHT * this.pixelRatio) / this.pixelRatio;
+      Math.round(fractionalRows * this.lineHeight * this.pixelRatio) / this.pixelRatio;
 
     context.save();
     context.beginPath();
     context.rect(
       left * this.cellWidth,
-      top * LINE_HEIGHT,
+      top * this.lineHeight,
       (right - left) * this.cellWidth,
-      (bottom - top) * LINE_HEIGHT,
+      (bottom - top) * this.lineHeight,
     );
     context.clip();
     const atlas = this.animatedRowAtlas(state, layout.grid, view.rows.length, left, right);
@@ -681,8 +686,8 @@ export class CanvasGridRenderer {
           if (slot === null || slot === undefined) {
             continue;
           }
-          const sourceTop = Math.round(slot * LINE_HEIGHT * this.pixelRatio);
-          const sourceBottom = Math.round((slot + 1) * LINE_HEIGHT * this.pixelRatio);
+          const sourceTop = Math.round(slot * this.lineHeight * this.pixelRatio);
+          const sourceBottom = Math.round((slot + 1) * this.lineHeight * this.pixelRatio);
           context.drawImage(
             atlas.canvas,
             0,
@@ -690,9 +695,9 @@ export class CanvasGridRenderer {
             atlas.canvas.width,
             sourceBottom - sourceTop,
             left * this.cellWidth,
-            top * LINE_HEIGHT + index * LINE_HEIGHT + fractionalPixels,
-            (right - left) * this.cellWidth,
-            LINE_HEIGHT,
+            top * this.lineHeight + index * this.lineHeight + fractionalPixels,
+            atlas.canvas.width / this.pixelRatio,
+            (sourceBottom - sourceTop) / this.pixelRatio,
           );
         }
         context.restore();
@@ -704,7 +709,7 @@ export class CanvasGridRenderer {
       if (row === null || row === undefined) {
         continue;
       }
-      const visualRow = top + index + fractionalPixels / LINE_HEIGHT;
+      const visualRow = top + index + fractionalPixels / this.lineHeight;
       this.drawRowBackgrounds(
         context,
         state,
@@ -721,7 +726,7 @@ export class CanvasGridRenderer {
       if (row === null || row === undefined) {
         continue;
       }
-      const visualRow = top + index + fractionalPixels / LINE_HEIGHT;
+      const visualRow = top + index + fractionalPixels / this.lineHeight;
       for (let column = left; column < right; column += 1) {
         const cell = row.cells[column];
         if (cell !== undefined) {
@@ -758,8 +763,8 @@ export class CanvasGridRenderer {
     }
 
     const canvas = prior?.canvas ?? ownerDocument.createElement("canvas");
-    const width = Math.max(1, Math.ceil((right - left) * this.cellWidth * this.pixelRatio));
-    const height = Math.max(1, Math.ceil(capacity * LINE_HEIGHT * this.pixelRatio));
+    const width = Math.max(1, Math.round((right - left) * this.cellWidth * this.pixelRatio));
+    const height = Math.max(1, Math.round(capacity * this.lineHeight * this.pixelRatio));
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d", { alpha: false });
@@ -822,9 +827,9 @@ export class CanvasGridRenderer {
     context.fillStyle = colorToCss(defaultBackground, FALLBACK_BACKGROUND);
     context.fillRect(
       atlas.left * this.cellWidth,
-      slot * LINE_HEIGHT,
+      slot * this.lineHeight,
       (atlas.right - atlas.left) * this.cellWidth,
-      LINE_HEIGHT,
+      this.lineHeight,
     );
     this.drawRowBackgrounds(
       context,
@@ -870,9 +875,9 @@ export class CanvasGridRenderer {
       context.fillStyle = colorToCss(runBackground, defaultBackground);
       context.fillRect(
         runStart * this.cellWidth,
-        visualRow * LINE_HEIGHT,
+        visualRow * this.lineHeight,
         (end - runStart) * this.cellWidth + 0.5,
-        LINE_HEIGHT,
+        this.lineHeight,
       );
       if (this.activeFrameStats !== null) {
         this.activeFrameStats.backgroundFills += 1;
@@ -916,7 +921,7 @@ export class CanvasGridRenderer {
     const highlight = this.resolveHighlight(state, cell.highlightId);
     const foreground = highlight.foreground ?? defaultForeground;
     const x = column * this.cellWidth;
-    const y = row * LINE_HEIGHT;
+    const y = row * this.lineHeight;
 
     if (!cell.continuation && cell.text.length > 0 && cell.text !== " ") {
       this.drawGlyph(context, cell.text, x, y, foreground, highlight);
@@ -939,7 +944,7 @@ export class CanvasGridRenderer {
     const weight = highlight.bold ? "700" : "400";
     context.font = `${style} ${weight} ${FONT_SIZE}px ${FONT_FAMILY}`;
     context.fillStyle = colorToCss(foreground, FALLBACK_FOREGROUND);
-    context.fillText(text, x, y + Math.max(0, (LINE_HEIGHT - FONT_SIZE) / 2));
+    context.fillText(text, x, y + Math.max(0, (this.lineHeight - FONT_SIZE) / 2));
   }
 
   private drawDecorations(
@@ -969,10 +974,10 @@ export class CanvasGridRenderer {
     context.lineWidth = 1;
 
     if (highlight.strikethrough) {
-      this.drawLine(context, x, y + Math.round(LINE_HEIGHT * 0.52));
+      this.drawLine(context, x, y + Math.round(this.lineHeight * 0.52));
     }
 
-    const underlineY = y + LINE_HEIGHT - 2;
+    const underlineY = y + this.lineHeight - 2;
     if (highlight.undercurl) {
       context.beginPath();
       for (let offset = 0; offset <= this.cellWidth; offset += 1) {
@@ -1043,25 +1048,25 @@ export class CanvasGridRenderer {
         : this.resolveHighlight(state, mode.attrId);
     const cursorColor = cursorHighlight?.background ?? cellForeground;
     const x = (layout.column + cursor.column) * this.cellWidth;
-    const y = (layout.row + cursor.row) * LINE_HEIGHT;
+    const y = (layout.row + cursor.row) * this.lineHeight;
 
     context.save();
     context.beginPath();
     context.rect(
       layout.column * this.cellWidth,
-      layout.row * LINE_HEIGHT,
+      layout.row * this.lineHeight,
       layout.width * this.cellWidth,
-      layout.height * LINE_HEIGHT,
+      layout.height * this.lineHeight,
     );
     context.clip();
     context.fillStyle = colorToCss(cursorColor, defaultForeground);
     if (shape === "vertical") {
-      context.fillRect(x, y, Math.max(1, (this.cellWidth * percentage) / 100), LINE_HEIGHT);
+      context.fillRect(x, y, Math.max(1, (this.cellWidth * percentage) / 100), this.lineHeight);
     } else if (shape === "horizontal") {
-      const height = Math.max(1, (LINE_HEIGHT * percentage) / 100);
-      context.fillRect(x, y + LINE_HEIGHT - height, this.cellWidth, height);
+      const height = Math.max(1, (this.lineHeight * percentage) / 100);
+      context.fillRect(x, y + this.lineHeight - height, this.cellWidth, height);
     } else {
-      context.fillRect(x, y, this.cellWidth, LINE_HEIGHT);
+      context.fillRect(x, y, this.cellWidth, this.lineHeight);
       if (!cell.continuation && cell.text.trim().length > 0) {
         const inverseForeground = cursorHighlight?.foreground ?? cellBackground;
         this.drawGlyph(context, cell.text, x, y, inverseForeground, cellHighlight);

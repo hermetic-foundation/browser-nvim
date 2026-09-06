@@ -143,6 +143,12 @@ The server accepts these optional environment variables:
 
 ## Desktop launcher
 
+The renderer uses the browser's actual device-pixel ratio at every zoom level,
+including zoom below 100%. Grid spacing is aligned to device pixels and cached
+scrolling rows are copied without rescaling, avoiding an extra blur pass.
+Font antialiasing still varies with the font, zoom, and display; this does not
+require browser settings or extensions.
+
 Desktop launches use a fresh `browser-nvim-<id>.localhost` hostname for each
 window. Chromium/Helium store native zoom by hostname (not port), so these
 addresses isolate zoom from other editor windows, browser-tty, and other local

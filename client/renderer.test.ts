@@ -83,6 +83,34 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
   return canvas;
 }
 
+describe("device-pixel grid sizing", () => {
+  it.each([0.5, 0.67, 0.8, 1.1, 1.375, 1.75, 2])("keeps cell and row strides integral at ratio %s", (ratio) => {
+    const canvas = recordingCanvas([]);
+    const renderer = new CanvasGridRenderer(canvas);
+    renderer.updateViewport(800, 600, ratio);
+    expect(renderer.metrics.pixelRatio).toBe(ratio);
+    for (const value of [renderer.metrics.cellWidth, renderer.metrics.lineHeight]) {
+      expect(value * ratio).toBeCloseTo(Math.round(value * ratio), 10);
+    }
+    expect(canvas.width).toBe(Math.round(800 * ratio));
+    expect(canvas.height).toBe(Math.round(600 * ratio));
+  });
+
+  it("does not add a backing pixel for floating-point zoom noise", () => {
+    const canvas = recordingCanvas([]);
+    const renderer = new CanvasGridRenderer(canvas);
+    renderer.updateViewport(1163.6363525390625, 654.5454406738281, 1.100000023841858);
+    expect(canvas.width).toBe(1280);
+    expect(canvas.height).toBe(720);
+  });
+
+  it.each([0, -1, NaN, Infinity])("rejects invalid pixel ratio %s", (ratio) => {
+    const renderer = new CanvasGridRenderer(recordingCanvas([]));
+    renderer.updateViewport(800, 600, ratio);
+    expect(renderer.metrics.pixelRatio).toBe(1);
+  });
+});
+
 function recordingRenderer(separateCursor = false): {
   readonly cursorOperations: DrawOperation[];
   readonly operations: DrawOperation[];
