@@ -4,7 +4,7 @@ import { isShortcut } from "../shared/preferences";
 import type { KeyboardEventLike } from "./input";
 
 const event: KeyboardEventLike = {
-  key: " ", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, isComposing: false,
+  key: "P", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, isComposing: false,
 };
 
 describe("keyboard mode shortcuts", () => {

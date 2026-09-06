@@ -44,7 +44,7 @@ clipboard-provider synchronization are not implemented yet. Native browser paste
 events are forwarded to Neovim while editing; Ctrl-V itself goes to Neovim.
 
 The editor starts in **Neovim keys** mode: keyboard shortcuts delivered to the
-page go to Neovim, including Ctrl-V for visual-block mode. **Ctrl+Shift+Space**
+page go to Neovim, including Ctrl-V for visual-block mode. **Ctrl+Shift+P**
 toggles **Browser keys enabled**, releasing keyboard events to the browser
 without sending typing, paste, or IME input to Neovim. Press the toggle again
 to resume editing. Holding it does not repeatedly switch modes.
@@ -56,7 +56,7 @@ There is no floating keyboard menu or mode indicator. Configure the toggle in
 ```json
 {
   "keyboard": {
-    "passthroughKey": "Ctrl+Shift+Space"
+    "passthroughKey": "Ctrl+Shift+P"
   }
 }
 ```

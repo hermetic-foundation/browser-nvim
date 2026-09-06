@@ -1,4 +1,4 @@
-export const DEFAULT_SHORTCUT = "Ctrl+Shift+Space";
+export const DEFAULT_SHORTCUT = "Ctrl+Shift+P";
 
 export function isShortcut(value: unknown): value is string {
   return typeof value === "string" && /^(?:(?:Ctrl\+)(?:Alt\+)?(?:Shift\+)?(?:Meta\+)?|Alt\+(?:Shift\+)?(?:Meta\+)?|(?:Shift\+)?Meta\+)(?:[A-Z0-9]|Space|F(?:[1-9]|1\d|2[0-4]))$/.test(value);
@@ -21,6 +21,6 @@ export function parsePreferences(value: unknown): Preferences {
   const options = keyboard as Record<string, unknown>;
   if (Object.keys(options).some((key) => key !== "passthroughKey")) throw new Error("unknown keyboard option");
   const shortcut = options.passthroughKey === undefined ? DEFAULT_SHORTCUT : options.passthroughKey;
-  if (!isShortcut(shortcut)) throw new Error("keyboard.passthroughKey must be a modified shortcut such as Ctrl+Shift+Space");
+  if (!isShortcut(shortcut)) throw new Error("keyboard.passthroughKey must be a modified shortcut such as Ctrl+Shift+P");
   return { keyboard: { passthroughKey: shortcut } };
 }

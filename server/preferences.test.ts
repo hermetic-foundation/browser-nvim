@@ -19,7 +19,7 @@ function config(directory: string, source: string): void {
 describe("XDG preferences", () => {
   it("uses defaults with no file", () => {
     const root = fixture();
-    expect(readPreferences({ HOME: root, XDG_CONFIG_DIRS: root }).keyboard.passthroughKey).toBe("Ctrl+Shift+Space");
+    expect(readPreferences({ HOME: root, XDG_CONFIG_DIRS: root }).keyboard.passthroughKey).toBe("Ctrl+Shift+P");
   });
   it.each([undefined, "", "relative/path"])("falls back to HOME for %s XDG_CONFIG_HOME", (xdg) => {
     const root = fixture();
@@ -34,7 +34,7 @@ describe("XDG preferences", () => {
     const env = { XDG_CONFIG_HOME: user, XDG_CONFIG_DIRS: `relative:${system}:${root}` };
     expect(readPreferences(env).keyboard.passthroughKey).toBe("Meta+Y");
     config(user, '{}');
-    expect(readPreferences(env).keyboard.passthroughKey).toBe("Ctrl+Shift+Space");
+    expect(readPreferences(env).keyboard.passthroughKey).toBe("Ctrl+Shift+P");
   });
   it("reports the path without echoing malformed file contents", () => {
     const root = fixture();

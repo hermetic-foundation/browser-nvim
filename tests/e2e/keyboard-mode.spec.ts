@@ -31,13 +31,13 @@ test("captures shortcuts by default and releases browser keys without sending th
   await page.keyboard.type("A");
   await expect(page.getByTestId("nvim-grid")).toHaveAttribute("data-mode", "insert");
 
-  await page.keyboard.press("Control+Shift+Space");
+  await page.keyboard.press("Control+Shift+p");
   await expect(page.locator("html")).toHaveAttribute("data-keyboard-mode", "browser");
   await expect(page.locator("#keyboard-controls, #keyboard-indicator, button, header, footer")).toHaveCount(0);
   await expect(page.getByTestId("nvim-input")).not.toBeFocused();
   // Holding the toggle must not oscillate modes.
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent("keydown", {
-    key: " ", ctrlKey: true, shiftKey: true, repeat: true, bubbles: true, cancelable: true,
+    key: "P", ctrlKey: true, shiftKey: true, repeat: true, bubbles: true, cancelable: true,
   })));
   await expect(page.locator("html")).toHaveAttribute("data-keyboard-mode", "browser");
 
@@ -57,7 +57,7 @@ test("captures shortcuts by default and releases browser keys without sending th
     return event.defaultPrevented;
   });
   expect(prevented).toBe(false);
-  await page.keyboard.press("Control+Shift+Space");
+  await page.keyboard.press("Control+Shift+p");
   await expect(page.locator("html")).toHaveAttribute("data-keyboard-mode", "neovim");
   await expect(page.getByTestId("nvim-input")).toBeFocused();
   await page.keyboard.type("_BACK");
@@ -92,7 +92,7 @@ for (const location of ["xdg", "home"] as const) {
       await page.keyboard.type("i");
       await page.keyboard.press("Control+Alt+z");
       await expect(page.getByTestId("screen-reader-grid")).toContainText("OLD_SETTING_IGNORED");
-      await page.keyboard.press("Control+Shift+Space");
+      await page.keyboard.press("Control+Shift+p");
       await expect(page.locator("html")).toHaveAttribute("data-keyboard-mode", "neovim");
       await page.keyboard.press("Control+Alt+y");
       await expect(page.locator("html")).toHaveAttribute("data-keyboard-mode", "browser");
@@ -121,7 +121,7 @@ test("does not forward paste or IME events during browser mode", async ({ page }
   await command(page, "enew!");
   await page.keyboard.type("iSAFE");
   await expect(page.getByTestId("screen-reader-grid")).toContainText("SAFE");
-  await page.keyboard.press("Control+Shift+Space");
+  await page.keyboard.press("Control+Shift+p");
   await page.getByTestId("nvim-input").evaluate((input) => {
     const data = new DataTransfer();
     data.setData("text/plain", "LEAK");
@@ -130,7 +130,7 @@ test("does not forward paste or IME events during browser mode", async ({ page }
     input.dispatchEvent(new CompositionEvent("compositionend", { data: "LEAK", bubbles: true }));
     input.dispatchEvent(new InputEvent("beforeinput", { data: "LEAK", inputType: "insertText", bubbles: true, cancelable: true }));
   });
-  await page.keyboard.press("Control+Shift+Space");
+  await page.keyboard.press("Control+Shift+p");
   await page.keyboard.type("_AFTER");
   await expect(page.getByTestId("screen-reader-grid")).toContainText("SAFE_AFTER");
   await expect(page.getByTestId("screen-reader-grid")).not.toContainText("LEAK");
