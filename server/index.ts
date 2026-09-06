@@ -8,6 +8,7 @@ import { extname, join, resolve, sep } from "node:path";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { APP_NAME } from "../shared/constants";
+import { readPreferences } from "./preferences";
 import { MAX_TEXT_BYTES } from "../shared/protocol";
 import { isAllowedWebSocketOrigin, readServerConfig } from "./config";
 import { createRuntimeState, type RuntimeState } from "./runtime-state";
@@ -19,6 +20,7 @@ import {
 } from "./worker-registry";
 
 const config = readServerConfig();
+const preferences = readPreferences();
 const browsers = new Set<WebSocket>();
 const SHUTDOWN_TIMEOUT_MS = 4_000;
 let stopping = false;
@@ -110,6 +112,11 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
 
   if (request.method !== "GET" && request.method !== "HEAD") {
     sendJson(response, 405, { error: "method not allowed" });
+    return;
+  }
+
+  if (url.pathname === "/api/config") {
+    sendJson(response, 200, preferences);
     return;
   }
 
