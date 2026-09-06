@@ -5,7 +5,6 @@ export default defineConfig({
     coverage: {
       reporter: ["text", "json-summary"],
     },
-    include: ["client/**/*.test.ts", "server/**/*.test.ts", "shared/**/*.test.ts"],
+    include: ["client/**/*.test.ts", "server/**/*.test.ts", "shared/**/*.test.ts", "launcher/**/*.test.ts"],
   },
 });
-
