@@ -125,6 +125,9 @@
           nativeBuildInputs = [pkgs.chromium];
           BROWSER_NVIM_E2E_SERVER_COMMAND = pkgs.lib.getExe package;
           PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = pkgs.lib.getExe pkgs.chromium;
+          FONTCONFIG_FILE = pkgs.makeFontsConf {
+            fontDirectories = [pkgs.dejavu_fonts];
+          };
           installPhase = ''
             runHook preInstall
             export HOME="$TMPDIR/home"
