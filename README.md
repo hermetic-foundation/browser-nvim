@@ -40,9 +40,25 @@ browser automatically reconnects to the same editor session.
 The initial UI deliberately uses Neovim's single composited line grid. Neovim
 continues to compose splits, floating windows, messages, and command-line UI
 into that grid. Externalized popup-menu or message widgets and browser
-clipboard-provider synchronization are not implemented yet. Browser paste uses
-Ctrl-V/Cmd-V; Ctrl-Q remains available as Vim's conventional visual-block
-equivalent when a literal Ctrl-V command is needed.
+clipboard-provider synchronization are not implemented yet. Use **Paste into
+Neovim** in the keyboard menu for browser clipboard paste.
+
+The editor starts in **Neovim keys** mode: keyboard shortcuts delivered to the
+page go to Neovim, including Ctrl-V for visual-block mode. **Ctrl+Shift+Space**
+toggles **Browser keys enabled**, releasing keyboard events to the browser
+without sending typing, paste, or IME input to Neovim. Press the toggle again
+to resume editing. Holding it does not repeatedly switch modes.
+
+The small keyboard menu in the upper-right corner provides a clickable mode
+toggle and a shortcut recorder. Focus **Toggle shortcut** and press a modified
+letter, number, Space, or function key to change the reserved combination.
+The shortcut is saved in this browser for the current origin; every new page
+starts in Neovim mode. Menu controls remain keyboard-accessible in either mode.
+
+Browser and OS shortcuts that never reach a webpage cannot be captured. If a
+browser shortcut moves focus to the address bar or another tab, return focus to
+the editor page before using its toggle. Browser mode releases keys; mouse
+interaction with Neovim continues normally.
 
 Smooth scrolling animates Neovim's flushed vertical `grid_scroll` regions and
 semantic `win_viewport.scroll_delta` updates with a 300 ms spring response while

@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   CompositionInput,
   formatMouseModifiers,
-  isBrowserPasteShortcut,
   isCompositionKeydown,
   keyboardEventToNvimInput,
   keyboardVerticalScrollDirection,
@@ -132,28 +131,6 @@ describe("keyboardVerticalScrollDirection", () => {
     expect(keyboardVerticalScrollDirection(keyEvent("j", { shiftKey: true }))).toBeNull();
     expect(keyboardVerticalScrollDirection(keyEvent("j", { altKey: true }))).toBeNull();
     expect(keyboardVerticalScrollDirection(keyEvent("j", { isComposing: true }))).toBeNull();
-  });
-});
-
-describe("isBrowserPasteShortcut", () => {
-  it("preserves the platform Ctrl/Cmd paste shortcuts for the browser", () => {
-    expect(isBrowserPasteShortcut(keyEvent("v", { ctrlKey: true }))).toBe(true);
-    expect(isBrowserPasteShortcut(keyEvent("V", { ctrlKey: true, shiftKey: true }))).toBe(true);
-    expect(isBrowserPasteShortcut(keyEvent("v", { metaKey: true }))).toBe(true);
-  });
-
-  it("leaves unrelated and AltGraph key combinations for Neovim input", () => {
-    expect(isBrowserPasteShortcut(keyEvent("v"))).toBe(false);
-    expect(isBrowserPasteShortcut(keyEvent("v", { altKey: true, ctrlKey: true }))).toBe(false);
-    expect(
-      isBrowserPasteShortcut(
-        keyEvent("v", {
-          altKey: true,
-          ctrlKey: true,
-          getModifierState: (modifier) => modifier === "AltGraph",
-        }),
-      ),
-    ).toBe(false);
   });
 });
 

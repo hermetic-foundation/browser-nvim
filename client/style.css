@@ -25,8 +25,48 @@ body {
 }
 
 button,
+input,
 textarea {
   font: inherit;
+}
+
+.keyboard-controls {
+  position: absolute;
+  z-index: 4;
+  top: 6px;
+  right: 8px;
+  max-width: min(320px, calc(100% - 16px));
+  font-size: 12px;
+  color: #d6dee3;
+  background: #172027;
+  border: 1px solid #50616c;
+  border-radius: 5px;
+}
+
+.keyboard-controls summary {
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+html[data-keyboard-mode="browser"] .keyboard-controls {
+  border-color: #e5ba72;
+  color: #ffe0a8;
+}
+
+.keyboard-menu {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+}
+
+.keyboard-menu p {
+  margin: 0;
+}
+
+.keyboard-menu button,
+.keyboard-menu input {
+  min-width: 0;
+  padding: 5px;
 }
 
 .app-shell {

@@ -138,14 +138,6 @@ export function keyboardVerticalScrollDirection(
   return null;
 }
 
-/** Let the browser deliver its ordinary paste event for platform paste shortcuts. */
-export function isBrowserPasteShortcut(event: KeyboardEventLike): boolean {
-  if (event.key.toLowerCase() !== "v" || event.altKey || event.getModifierState?.("AltGraph") === true) {
-    return false;
-  }
-  return event.metaKey || event.ctrlKey;
-}
-
 /** Format nvim_input_mouse() modifiers in stable S-C-A-D order. */
 export function formatMouseModifiers(event: ModifierEventLike): string {
   const modifiers: string[] = [];
@@ -212,6 +204,11 @@ export function wheelToNvim(deltaX: number, deltaY: number): WheelMouseAction | 
 export class CompositionInput {
   private composing = false;
   private pendingCommit: string | null = null;
+
+  public reset(): void {
+    this.composing = false;
+    this.pendingCommit = null;
+  }
 
   public get isComposing(): boolean {
     return this.composing;

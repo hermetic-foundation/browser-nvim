@@ -547,7 +547,9 @@ test("renders and controls Neovim through the browser UI", async ({ context, pag
   await page.keyboard.press("o");
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://127.0.0.1:4173" });
   await page.evaluate(() => navigator.clipboard.writeText("pasted α\nsecond line"));
-  await page.keyboard.press("Control+v");
+  await page.locator("#keyboard-indicator").click();
+  await page.getByRole("button", { name: "Paste into Neovim" }).click();
+  await expect(mirror).toContainText("second line");
   await page.keyboard.press("Escape");
 
   await expect
