@@ -27,7 +27,7 @@ browser automatically reconnects to the same editor session.
 - `ext_linegrid` rendering with 24-bit colors, highlight styles, cursor modes,
   scrolling, wide characters, damage-aware painting, and high-DPI canvas backing
 - Neovide-inspired smooth vertical scrolling with a critically damped spring,
-  independent two-axis cursor motion, interruption-safe retargeting, and
+  immediate cursor positioning, interruption-safe retargeting, and
   automatic reduced-motion support
 - keyboard notation, Unicode, IME composition, browser paste, mouse, focus,
   and responsive grid resizing through the dedicated Neovim UI API
@@ -53,9 +53,9 @@ release coasts briefly, and opposite input brakes before reversing. Raw browser
 input never moves pixels by itself; an expiring intent must match Neovim's next
 semantic viewport delta. It snaps directly to that redraw for reduced motion,
 resizes, unsupported horizontal copies, and structurally incompatible updates.
-Cursor cells use a separate 150 ms spring that composes with the viewport's
-moving coordinate frame, so ordinary movement and wheel-driven cursor changes
-remain continuous without delaying Neovim's authoritative state. Cursor-linked
+Cursor cells move immediately to Neovim's authoritative position on each rendered
+update, with no independent spring or typing animation. During smooth scrolling,
+the cursor follows the same viewport offset as its text. Cursor-linked
 grid decorations such as `CursorLine` and relative line numbers cross-fade while
 the cursor moves, so configured redraws do not visually jump ahead of it.
 

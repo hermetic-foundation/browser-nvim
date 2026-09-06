@@ -901,7 +901,49 @@ test("keeps fractional frames tiled across a Ctrl-E Ctrl-Y reversal", async ({ p
   await expect(canvas).toHaveAttribute("data-scroll-state", "idle");
 });
 
-test("animates the cursor without duplicating cursorline decorations", async ({ page }) => {
+test("paints the cursor at each typed character without animation delay", async ({ page }) => {
+  await installRedrawTrace(page);
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("data-session-state", "ready");
+  await runNvimCommand(page, "enew! | set nonumber norelativenumber signcolumn=no", "signcolumn=no");
+  await page.keyboard.press("i");
+  await page.clock.runFor(100);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+
+  const cursor = page.getByTestId("nvim-cursor-layer");
+  const leftPixel = async (): Promise<number> => cursor.evaluate((canvas: HTMLCanvasElement) => {
+    const pixels = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height).data;
+    let left = canvas.width;
+    for (let index = 3; index < pixels.length; index += 4) {
+      if (pixels[index]! > 0) left = Math.min(left, ((index - 3) / 4) % canvas.width);
+    }
+    return left;
+  });
+  const initialLeft = await leftPixel();
+  let priorLeft = initialLeft;
+  for (const character of "immediate") {
+    await clearRedrawTrace(page);
+    await page.keyboard.type(character);
+    await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
+    // Paint the received update, without giving a cursor spring time to settle.
+    await page.clock.runFor(20);
+    const nextLeft = await leftPixel();
+    expect(nextLeft).toBeGreaterThan(priorLeft);
+    await expect(cursor).not.toHaveAttribute("style", /translate/);
+    await expect(cursor).toHaveAttribute("data-cursor-animation-count", "0");
+    priorLeft = nextLeft;
+  }
+  await clearRedrawTrace(page);
+  await page.keyboard.press("Backspace");
+  await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
+  await page.clock.runFor(20);
+  expect(await leftPixel()).toBeLessThan(priorLeft);
+  await expect(cursor).not.toHaveAttribute("style", /translate/);
+  await expect(page.getByTestId("screen-reader-grid")).toContainText("immediat");
+});
+
+test("moves the cursor immediately without duplicating cursorline decorations", async ({ page }) => {
   await installRedrawTrace(page);
   await page.clock.install();
   await page.goto("/");
@@ -952,13 +994,12 @@ test("animates the cursor without duplicating cursorline decorations", async ({ 
   expect(downTrace.gridScrollObserved).toBe(false);
   await expect(scrollLayer).toHaveAttribute("data-scroll-state", "idle");
   await expect(scrollLayer).toHaveAttribute("data-scroll-animation-count", scrollCount ?? "0");
-  await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "animating");
-  await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount + 1));
+  await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
+  await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount));
 
   const initialDownFrame = await cursorMotionSnapshot(page);
-  expect(initialDownFrame.offsetRow).toBeGreaterThanOrEqual(-1);
-  expect(initialDownFrame.offsetRow).toBeLessThan(0);
-  expect(initialDownFrame.transform).toContain("translate");
+  expect(initialDownFrame.offsetRow).toBe(0);
+  expect(initialDownFrame.transform).toBe("");
 
   const destinationCursorRows = await renderedCursorRows(page);
   const destinationCursorLine = await colorBand(
@@ -980,33 +1021,27 @@ test("animates the cursor without duplicating cursorline decorations", async ({ 
 
   await page.clock.runFor(60);
   const movingDownFrame = await cursorMotionSnapshot(page);
-  expect(movingDownFrame.frameCount).toBeGreaterThan(initialDownFrame.frameCount);
-  expect(movingDownFrame.offsetRow).toBeGreaterThan(initialDownFrame.offsetRow);
-  expect(movingDownFrame.offsetRow).toBeLessThan(0);
-  expect(movingDownFrame.transform).not.toBe(initialDownFrame.transform);
+  expect(movingDownFrame).toEqual(initialDownFrame);
 
   await clearRedrawTrace(page);
   await page.keyboard.press("ArrowUp");
   await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
   await page.clock.runFor(40);
-  await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount + 2));
+  await expect(cursorLayer).toHaveAttribute("data-cursor-animation-count", String(cursorCount));
   const initialReverseFrame = await cursorMotionSnapshot(page);
-  expect(initialReverseFrame.offsetRow).toBeGreaterThan(0);
-  expect(initialReverseFrame.offsetRow).toBeLessThan(1);
-  expect(initialReverseFrame.transform).toContain("translate");
+  expect(initialReverseFrame.offsetRow).toBe(0);
+  expect(initialReverseFrame.transform).toBe("");
   expect(await firstVisibleBufferLine(page)).toBe(topLine);
 
   await page.clock.runFor(60);
   const movingReverseFrame = await cursorMotionSnapshot(page);
-  expect(movingReverseFrame.frameCount).toBeGreaterThan(initialReverseFrame.frameCount);
-  expect(movingReverseFrame.offsetRow).toBeLessThan(initialReverseFrame.offsetRow);
-  expect(movingReverseFrame.offsetRow).toBeGreaterThan(0);
+  expect(movingReverseFrame).toEqual(initialReverseFrame);
 
   await page.clock.runFor(1_000);
   await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
   await expect(cursorLayer).toHaveAttribute("data-cursor-offset-row", "0.0000");
   await expect(cursorLayer).not.toHaveAttribute("style", /translate/);
-  expect(Number((await cursorLayer.getAttribute("data-last-cursor-frame-count")) ?? "0")).toBeGreaterThan(2);
+  expect(Number((await cursorLayer.getAttribute("data-last-cursor-frame-count")) ?? "0")).toBe(0);
 });
 
 test("keeps highlighted buffer rows stationary during cursor motion", async ({ page }) => {
@@ -1040,7 +1075,7 @@ test("keeps highlighted buffer rows stationary during cursor motion", async ({ p
   await page.keyboard.press("ArrowDown");
   await expect.poll(async () => (await readRedrawTrace(page)).messageCount).toBeGreaterThan(0);
   await page.clock.runFor(40);
-  await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "animating");
+  await expect(cursorLayer).toHaveAttribute("data-cursor-motion-state", "idle");
   const animatedBand = await compositeColorBand(page, stableColor);
   expect(animatedBand.count).toBeGreaterThan(100);
   expect(animatedBand.minY).toBe(initialBand.minY);

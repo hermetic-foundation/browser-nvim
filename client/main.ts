@@ -2,7 +2,7 @@ import "./style.css";
 
 import { consumeLaunchToken } from "./auth";
 import { connectNvim, type NvimConnection } from "./connection";
-import { CanvasCursorAnimator } from "./cursor";
+import { CanvasCursorPositioner } from "./cursor";
 import { FlushedRedrawBatcher, NvimGridState, PRIMARY_GRID_ID, type NvimUiSnapshot } from "./grid";
 import { composedGridText, gridPointFromScreen, resolveGridLayouts, screenGridPoint } from "./layout";
 import { LineScrollAnimator } from "./line_scroll";
@@ -38,7 +38,7 @@ const launchToken = consumeLaunchToken(location, history, sessionStorage);
 const gridState = new NvimGridState();
 const redrawBatcher = new FlushedRedrawBatcher();
 const renderer = new CanvasGridRenderer(canvas, cursorCanvas);
-const cursorAnimator = new CanvasCursorAnimator(cursorCanvas);
+const cursorPositioner = new CanvasCursorPositioner(cursorCanvas);
 const performanceMonitor = new FramePerformanceMonitor(
   new URLSearchParams(location.search).has("profile"),
 );
@@ -49,7 +49,7 @@ const lineScrollAnimator = new LineScrollAnimator((timestamp) => {
   }
   const cursor = gridState.cursor;
   if (cursor !== null) {
-    cursorAnimator.shiftViewport(
+    cursorPositioner.shiftViewport(
       lineScrollAnimator.viewportOffsetRows(cursor.grid),
       renderer.metrics,
     );
@@ -198,7 +198,7 @@ function render(): void {
           snapshot.cursor.row,
           snapshot.cursor.column,
         );
-  cursorAnimator.commit(
+  cursorPositioner.commit(
     renderer.metrics,
     snapshot.cursor,
     lineScrollAnimator.viewportOffsetRows(snapshot.cursor?.grid ?? PRIMARY_GRID_ID),
@@ -219,7 +219,6 @@ function updateViewport(): GridDimensions {
   const dimensions = renderer.updateViewport(bounds.width, bounds.height);
   canvas.dataset.gridColumns = String(dimensions.columns);
   canvas.dataset.gridRows = String(dimensions.rows);
-  cursorAnimator.resize();
   lineScrollAnimator.snap();
   scheduleRender();
 
@@ -428,7 +427,6 @@ input.addEventListener("focus", () => {
 });
 input.addEventListener("blur", () => {
   renderer.setFocused(false);
-  cursorAnimator.cancel();
   scheduleRender();
   sendWhenReady((active) => active.focus(false));
 });
@@ -437,15 +435,12 @@ const resizeObserver = new ResizeObserver(scheduleResize);
 resizeObserver.observe(frame);
 
 lineScrollAnimator.setReducedMotion(reducedMotion.matches);
-cursorAnimator.setReducedMotion(reducedMotion.matches);
 reducedMotion.addEventListener("change", (event) => {
   lineScrollAnimator.setReducedMotion(event.matches);
-  cursorAnimator.setReducedMotion(event.matches);
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     lineScrollAnimator.snap();
-    cursorAnimator.cancel();
   }
 });
 
@@ -516,7 +511,6 @@ function openConnection(
       sessionEnded = true;
       redrawBatcher.reset();
       lineScrollAnimator.reset();
-      cursorAnimator.cancel();
       setStatus("closed", `Neovim exited${message.code === null ? "" : ` (${String(message.code)})`}`);
       overlay.dataset.state = "error";
       overlay.hidden = false;
@@ -580,7 +574,7 @@ window.addEventListener("beforeunload", () => {
     clearTimeout(reconnectTimer);
   }
   resizeObserver.disconnect();
-  cursorAnimator.destroy();
+  cursorPositioner.destroy();
   connection?.close();
 });
 window.addEventListener("resize", scheduleResize);
