@@ -192,6 +192,49 @@ disconnected restart worker is bounded by a two-minute reconnect grace period.
 installed. Startup failures are written to stderr and sent through
 `notify-send` when available.
 
+### New-session links without browser controls
+
+Use the CLI to start a new session or obtain a link, with no browser toolbar,
+context-menu override, or reserved editor keybinding:
+
+```sh
+browser-nvim new                              # open with xdg-open
+browser-nvim new --print-url                  # print only the link to stdout
+browser-nvim new --copy-url                   # copy to the system clipboard
+browser-nvim new --cwd ~/Projects/example --print-url
+nix run . -- new --print-url                  # with the user service installed
+```
+
+These commands start or reuse the installed user service. The default directory
+is the invoking shell's current directory; `--cwd` accepts absolute or relative
+paths. Creating a link does not start Neovim or reserve a session slot. Opening
+it creates a fresh editor in that directory, using the daemon's configured
+Neovim executable and arguments. Each link has its own zoom-isolated hostname.
+`--print-url` and `--copy-url` are mutually exclusive and do not open a browser.
+Copying uses the packaged `wl-copy` on Wayland or `xclip` on X11, and requires
+access to the graphical session's clipboard.
+
+Inside a browser-nvim editor, run:
+
+```vim
+:BrowserNvimNewLink
+```
+
+This asynchronously copies a fresh link using Neovim's effective current
+directory (including `:lcd`/`:tcd`) and reports success or failure inside Neovim.
+It has no default keybinding. It requires the installed user service and a
+graphical-session environment, just like the CLI; it does not open a browser.
+
+Links are local-machine launch capabilities, **not remote sharing URLs or
+bookmarks**. Each is single-use and expires five minutes after creation.
+Unopened links also become invalid when the daemon restarts. The random ticket
+is in the URL fragment, not a query parameter; it is removed from the address
+bar before redemption. Merely fetching the HTML cannot consume it. The reusable
+daemon authentication token is never embedded in a generated launch link.
+Treat links as secrets until used or expired. If a link is used, expired, or
+cannot launch a session (for example, the session limit is reached), create a
+new one. Existing sessions retain the normal daemon-restart reconnection behavior.
+
 ### NixOS module
 
 The flake exports `nixosModules.default`. Enabling it installs the desktop app
@@ -267,6 +310,10 @@ nix flake check -L
 It builds the installable package, type-checks, lints, runs unit tests, and
 drives Chromium through the installed package wrapper against a real Neovim
 process. For a faster iteration inside `nix develop`, use `npm run check`.
+The launch-link tests exercise the real X11 clipboard on an isolated Xvfb
+display, all CLI output modes, directory inheritance, and the Neovim command.
+The expiry E2E test waits five real minutes to verify the production lifetime;
+there is no production timeout override just for testing.
 
 The hermetic browser tests use `--clean` by default. The configuration-agnostic
 scroll artifact tests can also exercise the system Neovim configuration without
