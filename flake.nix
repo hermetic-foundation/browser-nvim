@@ -49,15 +49,20 @@
             "$out/share/browser-nvim/launcher" "$out/share/browser-nvim/server" "$out/share/systemd/user"
           cp -r dist/client/. "$out/share/browser-nvim/client/"
           cp dist/launcher/index.mjs "$out/share/browser-nvim/launcher/index.mjs"
+          cp dist/launcher/cli.mjs "$out/share/browser-nvim/launcher/cli.mjs"
           cp dist/server/index.cjs "$out/share/browser-nvim/server/index.cjs"
           cp dist/server/worker.cjs "$out/share/browser-nvim/server/worker.cjs"
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim" \
-            --add-flags "$out/share/browser-nvim/server/index.cjs" \
+            --add-flags "$out/share/browser-nvim/launcher/cli.mjs" \
+            --set BROWSER_NVIM_SERVER_ENTRY "$out/share/browser-nvim/server/index.cjs" \
+            --set-default BROWSER_NVIM_SYSTEMCTL ${pkgs.systemd}/bin/systemctl \
+            --set-default BROWSER_NVIM_OPEN_COMMAND ${pkgs.xdg-utils}/bin/xdg-open \
             --set BROWSER_NVIM_STATIC_DIR "$out/share/browser-nvim/client" \
             --set BROWSER_NVIM_WORKER "$out/bin/browser-nvim-worker" \
-            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim pkgs.wl-clipboard pkgs.xclip]}
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim-worker" \
             --add-flags "$out/share/browser-nvim/server/worker.cjs" \
+            --set BROWSER_NVIM_CLI "$out/bin/browser-nvim" \
             --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.neovim]}
           makeWrapper ${pkgs.nodejs_24}/bin/node "$out/bin/browser-nvim-launch" \
             --add-flags "$out/share/browser-nvim/launcher/index.mjs" \
@@ -122,7 +127,7 @@
           src = source;
           npmDeps = package.npmDeps;
           dontNpmBuild = true;
-          nativeBuildInputs = [pkgs.chromium];
+          nativeBuildInputs = [pkgs.chromium pkgs.xorg-server pkgs.xclip];
           BROWSER_NVIM_E2E_SERVER_COMMAND = pkgs.lib.getExe package;
           PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = pkgs.lib.getExe pkgs.chromium;
           FONTCONFIG_FILE = pkgs.makeFontsConf {
@@ -224,6 +229,8 @@
           pkgs.jujutsu
           pkgs.neovim
           pkgs.nodejs_24
+          pkgs.xorg-server
+          pkgs.xclip
         ];
         PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = pkgs.lib.getExe pkgs.chromium;
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";

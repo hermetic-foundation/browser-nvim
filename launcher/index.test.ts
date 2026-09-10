@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { EndpointState } from "../server/runtime-state";
 import {
   launchBrowserNvim,
+  parseNewOptions,
   readPrivateEndpoint,
   type LauncherDependencies,
 } from "./index";
@@ -19,6 +20,22 @@ const endpoint: EndpointState = {
   nonce: "0123456789abcdef0123456789abcdef",
   token: "abcdefghijklmnopqrstuvwxyzABCDEFGH012345678",
 };
+
+describe("new command arguments", () => {
+  it("defaults to opening in the invoking directory", () => {
+    expect(parseNewOptions([])).toEqual({ cwd: process.cwd(), output: "open" });
+    expect(parseNewOptions(["--print-url"])).toEqual({ cwd: process.cwd(), output: "print" });
+    expect(parseNewOptions(["--copy-url", "--cwd", "/tmp/a b"])).toEqual({ cwd: "/tmp/a b", output: "copy" });
+    expect(parseNewOptions(["--cwd", ".", "--print-url"]).cwd).toBe(process.cwd());
+  });
+
+  it.each([
+    ["--cwd"], ["--cwd", ""], ["--cwd", "--print-url"], ["--unknown"],
+    ["--print-url", "--copy-url"], ["--copy-url", "--copy-url"], ["--cwd", "/tmp", "--cwd", "/"],
+  ])("rejects invalid arguments %j", (...args) => {
+    expect(() => parseNewOptions(args)).toThrow("Usage:");
+  });
+});
 
 describe("desktop launcher", () => {
   it("opens an existing healthy service idempotently", async () => {

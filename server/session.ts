@@ -355,6 +355,20 @@ export class NvimSession {
         website: "https://github.com/hermetic-foundation/browser-nvim",
       },
     ]);
+    await this.rpc.request("nvim_exec_lua", [`
+      vim.api.nvim_create_user_command('BrowserNvimNewLink', function()
+        local cli = vim.env.BROWSER_NVIM_CLI or 'browser-nvim'
+        vim.system({cli, 'new', '--cwd', vim.fn.getcwd(), '--copy-url'}, {text=true}, function(result)
+          vim.schedule(function()
+            if result.code == 0 then
+              vim.notify('New browser-nvim session link copied (expires in five minutes)')
+            else
+              vim.notify(result.stderr or 'Unable to copy session link', vim.log.levels.ERROR)
+            end
+          end)
+        end)
+      end, {desc='Copy a link for a new browser-nvim session in the current directory'})
+    `, []]);
     return metadata;
   }
 

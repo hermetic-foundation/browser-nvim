@@ -34,7 +34,9 @@ const input = element("#nvim-input", HTMLTextAreaElement);
 const mirror = element("#screen-reader-grid", HTMLPreElement);
 const overlay = element("#connection-overlay", HTMLElement);
 const overlayMessage = element("#overlay-message", HTMLElement);
-const launchToken = consumeLaunchToken(location, history, sessionStorage);
+const launchTicket = new URLSearchParams(location.hash.slice(1)).get("ticket");
+if (launchTicket !== null) history.replaceState(null, "", `${location.pathname}${location.search}`);
+let launchToken = consumeLaunchToken(location, history, sessionStorage);
 let browserKeys = false;
 let toggleShortcut = DEFAULT_SHORTCUT;
 
@@ -481,6 +483,21 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function start(): Promise<void> {
+  if (launchTicket !== null) {
+    const response = await fetch("/api/launch-links/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket: launchTicket }),
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error("This launch link is expired, already used, or unavailable. Create a new link.");
+    const result = await response.json() as { token: string; sessionId: string };
+    launchToken = consumeLaunchToken(
+      { hash: `#token=${result.token}`, pathname: location.pathname, search: location.search },
+      history, sessionStorage,
+    );
+    sessionId = result.sessionId;
+  }
   await document.fonts.ready;
   const initialSize = updateViewport();
   lastRequestedSize = initialSize;

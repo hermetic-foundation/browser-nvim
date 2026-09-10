@@ -1,7 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { parseEndpointState, type EndpointState } from "../server/runtime-state";
@@ -75,6 +74,7 @@ export async function probeEndpoint(endpoint: EndpointState): Promise<boolean> {
 export async function launchBrowserNvim(
   dependencies: LauncherDependencies,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  createUrl: (endpoint: EndpointState) => string | Promise<string> = endpointUrl,
 ): Promise<string> {
   await dependencies.startService();
   const deadline = dependencies.now() + timeoutMs;
@@ -85,7 +85,7 @@ export async function launchBrowserNvim(
       dependencies.processExists(endpoint.pid) &&
       (await dependencies.probe(endpoint))
     ) {
-      const url = endpointUrl(endpoint);
+      const url = await createUrl(endpoint);
       await dependencies.open(url);
       return url;
     }
@@ -94,7 +94,47 @@ export async function launchBrowserNvim(
   throw new Error("browser-nvim did not publish a healthy endpoint in time.");
 }
 
-async function run(): Promise<void> {
+export interface NewOptions {
+  readonly cwd: string;
+  readonly output: "open" | "print" | "copy";
+}
+
+export function parseNewOptions(args: readonly string[]): NewOptions {
+  let cwd = process.cwd();
+  let hasCwd = false;
+  let output: NewOptions["output"] = "open";
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--cwd" && !hasCwd && args[index + 1] && !args[index + 1]!.startsWith("--")) {
+      hasCwd = true;
+      cwd = resolve(args[++index]!);
+    } else if ((arg === "--print-url" || arg === "--copy-url") && output === "open") {
+      output = arg === "--print-url" ? "print" : "copy";
+    } else {
+      throw new Error("Usage: browser-nvim new [--cwd DIRECTORY] [--print-url | --copy-url]");
+    }
+  }
+  return { cwd, output };
+}
+
+async function copyUrl(url: string): Promise<void> {
+  const wayland = Boolean(process.env.WAYLAND_DISPLAY);
+  const command = wayland ? "wl-copy" : "xclip";
+  const args = wayland ? ["--type", "text/plain"] : ["-selection", "clipboard"];
+  await new Promise<void>((resolveCopy, reject) => {
+    // Clipboard tools fork an owner that outlives the command. Never give it
+    // pipes to our caller: those would keep execFile/vim.system waiting forever.
+    const child = spawn(command, args, { stdio: ["pipe", "ignore", "ignore"] });
+    child.on("error", reject);
+    child.stdin.on("error", reject);
+    child.on("exit", (code) => code === 0 ? resolveCopy() : reject(new Error(
+      `Clipboard copy failed (${command}); check access to your graphical session`,
+    )));
+    child.stdin.end(url);
+  });
+}
+
+export async function run(newOptions?: NewOptions): Promise<void> {
   const xdgRuntimeDirectory = process.env.XDG_RUNTIME_DIR;
   if (xdgRuntimeDirectory === undefined || xdgRuntimeDirectory.length === 0) {
     throw new Error("XDG_RUNTIME_DIR is unavailable; log in through a user session first.");
@@ -114,23 +154,27 @@ async function run(): Promise<void> {
     processExists,
     probe: probeEndpoint,
     open: async (url) => {
-      await execFileAsync(opener, [url]);
+      if (newOptions?.output === "print") process.stdout.write(`${url}\n`);
+      else if (newOptions?.output === "copy") await copyUrl(url);
+      else await execFileAsync(opener, [url]);
     },
     delay: (milliseconds) => new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds)),
     now: Date.now,
-  });
-}
-
-if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  void run().catch(async (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`browser-nvim-launch: ${message}\n`);
-    const notifier = process.env.BROWSER_NVIM_NOTIFY_COMMAND ?? "notify-send";
-    try {
-      await execFileAsync(notifier, ["browser-nvim failed to start", message]);
-    } catch {
-      // Desktop notifications are best effort; stderr remains authoritative.
-    }
-    process.exitCode = 1;
+  }, DEFAULT_TIMEOUT_MS, newOptions === undefined ? endpointUrl : async (endpoint) => {
+    const response = await fetch(`http://${endpoint.host}:${endpoint.port}/api/launch-links`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${endpoint.token}`,
+        "X-Browser-Nvim-Nonce": endpoint.nonce,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cwd: newOptions.cwd }),
+      redirect: "error",
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`Unable to create launch link (${response.status})`);
+    const { ticket } = await response.json() as { ticket: string };
+    if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw new Error("Invalid launch ticket response");
+    return windowUrl(`http://${endpoint.host}:${endpoint.port}/#ticket=${ticket}`);
   });
 }
