@@ -42,6 +42,9 @@
         nativeBuildInputs = [pkgs.desktop-file-utils pkgs.makeWrapper];
 
         npmBuildScript = "build";
+        preBuild = ''
+          export GOMAXPROCS="$NIX_BUILD_CORES"
+        '';
 
         installPhase = ''
           runHook preInstall
@@ -110,6 +113,7 @@
           dontNpmBuild = true;
           installPhase = ''
             runHook preInstall
+            export GOMAXPROCS="$NIX_BUILD_CORES"
             ${command}
             touch "$out"
             runHook postInstall
@@ -120,7 +124,7 @@
         build = package;
         typecheck = mkCheck "typecheck" "npm run typecheck";
         lint = mkCheck "lint" "npm run lint";
-        unit = mkCheck "unit" "npm run test";
+        unit = mkCheck "unit" ''npm run test -- --maxWorkers="$NIX_BUILD_CORES"'';
         e2e = pkgs.buildNpmPackage {
           pname = "browser-nvim-e2e";
           version = "0.1.0";
