@@ -210,6 +210,7 @@ export interface NvimUiSnapshot {
 interface MutableGridRow {
   cells: GridCell[];
   wrap: boolean;
+  cachedSnapshot: { readonly row: GridRowSnapshot; readonly text: string } | null;
 }
 
 interface MutableGrid {
@@ -217,6 +218,7 @@ interface MutableGrid {
   width: number;
   height: number;
   rows: MutableGridRow[];
+  cachedSnapshot: GridSnapshot | null;
 }
 
 const EMPTY_CELL: GridCell = Object.freeze({ text: " ", highlightId: 0, continuation: false });
@@ -544,7 +546,7 @@ export class NvimGridState {
       }
     }
 
-    this.mutableGrids.set(id, { id, width, height, rows });
+    this.mutableGrids.set(id, { id, width, height, rows, cachedSnapshot: null });
   }
 
   private applyGridClear(parameters: readonly unknown[]): void {
@@ -552,6 +554,7 @@ export class NvimGridState {
     const grid = id === null ? undefined : this.mutableGrids.get(id);
     if (grid !== undefined) {
       grid.rows = createRows(grid.width, grid.height);
+      grid.cachedSnapshot = null;
     }
   }
 
@@ -766,7 +769,12 @@ export class NvimGridState {
       }
       const repeat = positiveInteger(rawCell[2]) ?? 1;
       for (let count = 0; count < repeat && column < grid.width; count += 1) {
-        row.cells[column] = { text: rawCell[0], highlightId, continuation: rawCell[0].length === 0 };
+        const prior = row.cells[column];
+        if (prior?.text !== rawCell[0] || prior.highlightId !== highlightId) {
+          row.cells[column] = { text: rawCell[0], highlightId, continuation: rawCell[0].length === 0 };
+          row.cachedSnapshot = null;
+          grid.cachedSnapshot = null;
+        }
         column += 1;
       }
       if (column >= grid.width) {
@@ -774,8 +782,10 @@ export class NvimGridState {
       }
     }
 
-    if (typeof parameters[4] === "boolean") {
+    if (typeof parameters[4] === "boolean" && parameters[4] !== row.wrap) {
       row.wrap = parameters[4];
+      row.cachedSnapshot = null;
+      grid.cachedSnapshot = null;
     }
   }
 
@@ -820,16 +830,20 @@ export class NvimGridState {
       return;
     }
 
-    const sourceRows = grid.rows.map((row) => ({ cells: [...row.cells], wrap: row.wrap }));
+    // Snapshot only the affected rows before writing, so overlapping copies
+    // remain safe and existing immutable row snapshots can be reused.
+    const sourceRows = grid.rows.slice(top, bottom).map((row) => snapshotRow(row).row);
     for (let row = top; row < bottom; row += 1) {
       for (let column = left; column < right; column += 1) {
         const sourceRow = row + rowDelta;
         const sourceColumn = column + columnDelta;
         if (sourceRow >= top && sourceRow < bottom && sourceColumn >= left && sourceColumn < right) {
-          const source = sourceRows[sourceRow]?.cells[sourceColumn];
+          const source = sourceRows[sourceRow - top]?.cells[sourceColumn];
           const destination = grid.rows[row];
-          if (source !== undefined && destination !== undefined) {
+          if (source !== undefined && destination !== undefined && destination.cells[column] !== source) {
             destination.cells[column] = source;
+            destination.cachedSnapshot = null;
+            grid.cachedSnapshot = null;
           }
         }
       }
@@ -840,9 +854,11 @@ export class NvimGridState {
         const sourceRow = row + rowDelta;
         if (sourceRow >= top && sourceRow < bottom) {
           const destination = grid.rows[row];
-          const source = sourceRows[sourceRow];
-          if (destination !== undefined && source !== undefined) {
+          const source = sourceRows[sourceRow - top];
+          if (destination !== undefined && source !== undefined && destination.wrap !== source.wrap) {
             destination.wrap = source.wrap;
+            destination.cachedSnapshot = null;
+            grid.cachedSnapshot = null;
           }
         }
       }
@@ -881,13 +897,28 @@ function createRows(width: number, height: number): MutableGridRow[] {
   return Array.from({ length: height }, () => ({
     cells: Array.from({ length: width }, () => EMPTY_CELL),
     wrap: false,
+    cachedSnapshot: null,
   }));
 }
 
+function snapshotRow(row: MutableGridRow): NonNullable<MutableGridRow["cachedSnapshot"]> {
+  if (row.cachedSnapshot === null) {
+    row.cachedSnapshot = {
+      row: { cells: [...row.cells], wrap: row.wrap },
+      text: row.cells.map((cell) => cell.text).join(""),
+    };
+  }
+  return row.cachedSnapshot;
+}
+
 function snapshotGrid(grid: MutableGrid): GridSnapshot {
-  const rows = grid.rows.map((row) => ({ cells: [...row.cells], wrap: row.wrap }));
-  const textLines = rows.map((row) => row.cells.map((cell) => cell.text).join(""));
-  return {
+  if (grid.cachedSnapshot !== null) {
+    return grid.cachedSnapshot;
+  }
+  const snapshots = grid.rows.map(snapshotRow);
+  const rows = snapshots.map((snapshot) => snapshot.row);
+  const textLines = snapshots.map((snapshot) => snapshot.text);
+  grid.cachedSnapshot = {
     id: grid.id,
     width: grid.width,
     height: grid.height,
@@ -895,6 +926,7 @@ function snapshotGrid(grid: MutableGrid): GridSnapshot {
     textLines,
     text: textLines.join("\n"),
   };
+  return grid.cachedSnapshot;
 }
 
 function parseHighlightAttributes(value: Record<string, unknown>): HighlightAttributes {

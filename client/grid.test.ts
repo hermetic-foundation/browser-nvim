@@ -61,6 +61,125 @@ describe("NvimGridState", () => {
     expect(state.snapshot()).toBe(second);
   });
 
+  it("shares unchanged grids and rows across cursor, palette, and other-grid redraws", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 3, 2], [2, 3, 2]],
+      ["grid_line", [1, 0, 0, [["A", 1, 3]], false], [2, 0, 0, [["B", 2, 3]], false]],
+      ["flush", []],
+    ]);
+    const first = state.snapshot();
+    expect(state.getGrid(1)).toBe(first.primaryGrid);
+
+    state.applyRedraw([
+      ["grid_cursor_goto", [1, 1, 2]],
+      ["hl_attr_define", [1, { foreground: 0xff0000 }, {}, []]],
+      ["flush", []],
+    ]);
+    const cursorOnly = state.snapshot();
+    expect(cursorOnly).not.toBe(first);
+    expect(cursorOnly.primaryGrid).toBe(first.primaryGrid);
+    expect(cursorOnly.grids.get(2)).toBe(first.grids.get(2));
+    expect(cursorOnly.highlights.get(1)?.rgb.foreground).toBe(0xff0000);
+
+    state.applyRedraw([
+      ["grid_line", [2, 0, 1, [["C", 2]], false]],
+      ["flush", []],
+    ]);
+    const edited = state.snapshot();
+    expect(edited.primaryGrid).toBe(first.primaryGrid);
+    expect(edited.grids.get(2)).not.toBe(first.grids.get(2));
+    expect(edited.grids.get(2)?.rows[1]).toBe(first.grids.get(2)?.rows[1]);
+    expect(first.grids.get(2)?.text).toBe("BBB\n   ");
+    expect(edited.grids.get(2)?.text).toBe("BCB\n   ");
+  });
+
+  it("replaces only changed row snapshots, including highlight and wrap changes", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([
+      ["grid_resize", [1, 3, 3]],
+      ["grid_line", [1, 1, 0, [["A", 1, 3]], false]],
+      ["flush", []],
+    ]);
+    const first = state.primaryGrid;
+
+    state.applyRedraw([["grid_line", [1, 1, 1, [["B", 2]], true]], ["flush", []]]);
+    const edited = state.primaryGrid;
+    expect(edited?.rows[0]).toBe(first?.rows[0]);
+    expect(edited?.rows[1]).not.toBe(first?.rows[1]);
+    expect(edited?.rows[2]).toBe(first?.rows[2]);
+    expect(first?.text).toBe("   \nAAA\n   ");
+    expect(first?.rows[1]?.wrap).toBe(false);
+    expect(edited?.text).toBe("   \nABA\n   ");
+    expect(edited?.rows[1]?.wrap).toBe(true);
+
+    state.applyRedraw([["grid_line", [1, 1, 1, [["B", 3]], true]], ["flush", []]]);
+    const highlighted = state.primaryGrid;
+    expect(highlighted?.rows[1]).not.toBe(edited?.rows[1]);
+    expect(highlighted?.rows[1]?.cells[1]?.highlightId).toBe(3);
+    expect(edited?.rows[1]?.cells[1]?.highlightId).toBe(2);
+    expect(highlighted?.rows[0]).toBe(edited?.rows[0]);
+
+    state.applyRedraw([["grid_line", [1, 1, 0, [], false]], ["flush", []]]);
+    const unwrapped = state.primaryGrid;
+    expect(unwrapped?.rows[1]).not.toBe(highlighted?.rows[1]);
+    expect(unwrapped?.rows[1]?.wrap).toBe(false);
+    expect(highlighted?.rows[1]?.wrap).toBe(true);
+
+    state.applyRedraw([["grid_line", [1, 1, 1, [["B", 3]], false]], ["flush", []]]);
+    expect(state.primaryGrid).toBe(unwrapped);
+  });
+
+  it.each([
+    { name: "full-width vertical", region: [1, 1, 4, 0, 5, 1, 0], expected: ["abcde", "klmno", "pqrst", "pqrst", "uvwxy"] },
+    { name: "partial-width vertical", region: [1, 1, 4, 1, 4, 1, 0], expected: ["abcde", "flmnj", "kqrso", "pqrst", "uvwxy"] },
+    { name: "horizontal", region: [1, 1, 4, 1, 5, 0, -1], expected: ["abcde", "fgghi", "kllmn", "pqqrs", "uvwxy"] },
+    { name: "diagonal", region: [1, 1, 4, 1, 5, -1, 1], expected: ["abcde", "fghij", "khijo", "pmnot", "uvwxy"] },
+  ])("preserves old snapshots and unaffected row identities during $name scrolling", ({ region, expected }) => {
+    const state = new NvimGridState();
+    const original = ["abcde", "fghij", "klmno", "pqrst", "uvwxy"];
+    state.applyRedraw([
+      ["grid_resize", [1, 5, 5]],
+      ...original.map((line, row) => ["grid_line", [1, row, 0, [...line].map((text) => [text, row + 1]), row % 2 === 1]]),
+      ["flush", []],
+    ]);
+    const first = state.primaryGrid;
+
+    state.applyRedraw([["grid_scroll", region], ["flush", []]]);
+    const scrolled = state.primaryGrid;
+    expect(scrolled?.textLines).toEqual(expected);
+    expect(first?.textLines).toEqual(original);
+    expect(first?.rows.map((row) => row.cells.map((cell) => cell.text).join(""))).toEqual(original);
+    expect(first?.rows.map((row) => row.wrap)).toEqual([false, true, false, true, false]);
+    expect(scrolled?.rows[0]).toBe(first?.rows[0]);
+    expect(scrolled?.rows[4]).toBe(first?.rows[4]);
+
+    state.applyRedraw([["grid_line", [1, 2, 0, [["X", 9, 5]], true]], ["flush", []]]);
+    expect(state.primaryGrid?.textLines[2]).toBe("XXXXX");
+    expect(scrolled?.textLines).toEqual(expected);
+    expect(scrolled?.rows.map((row) => row.cells.map((cell) => cell.text).join(""))).toEqual(expected);
+    expect(first?.textLines).toEqual(original);
+  });
+
+  it("invalidates cached grids on resize and clear while preserving published rows", () => {
+    const state = new NvimGridState();
+    state.applyRedraw([["grid_resize", [1, 2, 1]], ["grid_line", [1, 0, 0, [["A", 1, 2]], true]]]);
+    const first = state.primaryGrid;
+    state.applyRedraw([["grid_resize", [1, 3, 2]]]);
+    const resized = state.primaryGrid;
+    expect(resized?.textLines).toEqual(["AA ", "   "]);
+    expect(first?.textLines).toEqual(["AA"]);
+
+    state.applyRedraw([["grid_clear", [1]]]);
+    expect(state.primaryGrid?.textLines).toEqual(["   ", "   "]);
+    expect(resized?.textLines).toEqual(["AA ", "   "]);
+    expect(resized?.rows[0]?.wrap).toBe(true);
+    expect(state.primaryGrid?.rows[0]?.wrap).toBe(false);
+    state.applyRedraw([["grid_destroy", [1]], ["grid_resize", [1, 2, 1]]]);
+    expect(state.primaryGrid?.text).toBe("  ");
+    expect(first?.text).toBe("AA");
+  });
+
   it("applies grouped redraw tuples in order and revises only on flush", () => {
     const state = new NvimGridState();
 
