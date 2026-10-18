@@ -353,9 +353,29 @@ window.__browserNvimPerformance.snapshot();
 
 The snapshot reports median, p95, and maximum timings, including the latency from
 an animation callback to its completed canvas paint, plus per-frame grid, cell,
-background-fill, glyph, decoration, and highlight-lookup counts. The same capture
+background-fill, glyph, decoration, actual highlight-lookup, and prepared drawing
+style cache-hit counts. The same capture
 is exercised by Playwright in `tests/e2e/performance.spec.ts` for both clean and
 configured Neovim sessions.
+
+Grid snapshots reuse unchanged grids and rows across redraw batches; cursor-only
+updates no longer copy the complete viewport. The renderer prepares colors,
+blending, fonts, and decoration styles once per highlight and palette revision.
+Palette updates invalidate those styles and the scrolling atlas.
+
+Reproduce the CPU benchmarks inside the pinned development environment:
+
+```sh
+nix develop -c node --import tsx scripts/benchmark-grid.ts
+nix develop -c node --import tsx scripts/benchmark-renderer.ts
+```
+
+The grid benchmark measures 2,000 redraw/snapshot cycles with two 200×60 grids.
+The renderer benchmark uses a recording-free fake canvas to isolate JavaScript
+work; it excludes browser rasterization and GPU work. Both are diagnostic tools,
+not timing assertions in CI. The installed-package browser tests verify cache
+reuse, palette updates, editing, scrolling, and resizing alongside the existing
+pixel-artifact and zoom checks.
 
 ## Security
 
