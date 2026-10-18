@@ -16,9 +16,14 @@ type DrawOperation =
   | {
       readonly kind: "fillText";
       readonly fillStyle: string;
+      readonly font: string;
       readonly text: string;
       readonly x: number;
       readonly y: number;
+    }
+  | {
+      readonly kind: "stroke";
+      readonly strokeStyle: string;
     };
 
 function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
@@ -47,6 +52,7 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
       operations.push({
         kind: "fillText",
         fillStyle: String(context.fillStyle),
+        font: context.font,
         text,
         x: x + translation.x,
         y: y + translation.y,
@@ -68,7 +74,9 @@ function recordingCanvas(operations: DrawOperation[]): HTMLCanvasElement {
     setTransform(): void {
       translation = { x: 0, y: 0 };
     },
-    stroke(): void {},
+    stroke(): void {
+      operations.push({ kind: "stroke", strokeStyle: context.strokeStyle });
+    },
     translate(x: number, y: number): void {
       translation = { x: translation.x + x, y: translation.y + y };
     },
@@ -344,8 +352,132 @@ describe("canvas renderer helpers", () => {
       fullRender: true,
       glyphs: 4,
       grids: 2,
-      highlightLookups: 62,
+      drawStyleCacheHits: 61,
+      highlightLookups: 1,
     });
+  });
+
+  it("prepares each palette highlight once across backgrounds, glyphs, and frames", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0x102030, 0xffffff, 0, 0]],
+      ["hl_attr_define", [1, { foreground: 0xaabbcc, background: 0x304050, bold: true, italic: true, blend: 50 }, {}, []]],
+      ["grid_resize", [1, 5, 2]],
+      ["grid_line", [1, 0, 0, [["a", 0, 5]], false], [1, 1, 0, [["b", 1, 5]], false]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(50, 40, 1);
+    renderer.setProfiling(true);
+    operations.length = 0;
+
+    renderer.render(state);
+    expect(renderer.frameStats).toMatchObject({ highlightLookups: 2, drawStyleCacheHits: 18 });
+    expect(operations.find((operation) => operation.kind === "fillText" && operation.text === "b")).toMatchObject({
+      fillStyle: "#aabbcc",
+      font: expect.stringMatching(/^italic 700 14px /),
+    });
+    expect(operations.find((operation) => operation.kind === "fillRect" && operation.y === 20)).toMatchObject({
+      fillStyle: "#203040",
+    });
+    const original = [...operations];
+    operations.length = 0;
+
+    renderer.render(state);
+    expect(renderer.frameStats).toMatchObject({ highlightLookups: 0, drawStyleCacheHits: 20 });
+    expect(operations).toEqual(original);
+  });
+
+  it("invalidates prepared styles on highlight redefinition and default-color changes", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["default_colors_set", [0xffffff, 0x102030, 0xffffff, 0, 0]],
+      ["hl_attr_define", [1, { background: 0x304050, blend: 50 }, {}, []]],
+      ["grid_resize", [1, 1, 1]],
+      ["grid_line", [1, 0, 0, [["a", 1]], false]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(10, 20, 1);
+    renderer.setProfiling(true);
+    renderer.render(state);
+
+    state.applyRedraw([
+      ["hl_attr_define", [1, { foreground: 0xaabbcc, background: 0x506070, blend: 50, bold: true }, {}, []]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+    renderer.render(state);
+    expect(renderer.frameStats.highlightLookups).toBe(1);
+    expect(operations.find((operation) => operation.kind === "fillText")).toMatchObject({
+      fillStyle: "#aabbcc",
+      font: expect.stringMatching(/^normal 700 14px /),
+    });
+    expect(operations.findLast((operation) => operation.kind === "fillRect")).toMatchObject({ fillStyle: "#304050" });
+
+    state.applyRedraw([
+      ["default_colors_set", [0xaaffaa, 0x304050, 0xffffff, 0, 0]],
+      ["hl_attr_define", [1, { background: 0x506070, blend: 50 }, {}, []]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+    renderer.render(state);
+    expect(renderer.frameStats.highlightLookups).toBe(1);
+    expect(operations.find((operation) => operation.kind === "fillText")).toMatchObject({ fillStyle: "#aaffaa" });
+    expect(operations.findLast((operation) => operation.kind === "fillRect")).toMatchObject({ fillStyle: "#405060" });
+  });
+
+  it("does not reuse prepared highlights between grid states with equal palette revisions", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const createState = (foreground: number): NvimGridState => gridState([
+      ["hl_attr_define", [1, { foreground }, {}, []]],
+      ["grid_resize", [1, 1, 1]],
+      ["grid_line", [1, 0, 0, [["a", 1]], false]],
+      ["flush", []],
+    ]);
+    const first = createState(0xff0000);
+    const second = createState(0x00ff00);
+    expect(first.paletteRevision).toBe(second.paletteRevision);
+    renderer.updateViewport(10, 20, 1);
+    renderer.setProfiling(true);
+    renderer.render(first);
+    operations.length = 0;
+    renderer.render(second);
+    expect(renderer.frameStats.highlightLookups).toBe(1);
+    expect(operations.find((operation) => operation.kind === "fillText")).toMatchObject({ fillStyle: "#00ff00" });
+  });
+
+  it("keeps decorations on blank cells and refreshes their cached special color", () => {
+    const { operations, renderer } = recordingRenderer(true);
+    const state = gridState([
+      ["hl_attr_define", [1, { foreground: 0xaabbcc, special: 0xff0000, underline: true, strikethrough: true }, {}, []]],
+      ["grid_resize", [1, 1, 1]],
+      ["grid_line", [1, 0, 0, [[" ", 1]], false]],
+      ["flush", []],
+    ]);
+    renderer.updateViewport(10, 20, 1);
+    renderer.setProfiling(true);
+    renderer.render(state);
+    expect(renderer.frameStats.decorations).toBe(1);
+    expect(operations.filter((operation) => operation.kind === "stroke")).toEqual([
+      { kind: "stroke", strokeStyle: "#ff0000" },
+      { kind: "stroke", strokeStyle: "#ff0000" },
+    ]);
+    expect(operations.filter((operation) => operation.kind === "fillText")).toEqual([]);
+
+    state.applyRedraw([
+      ["hl_attr_define", [1, { special: 0x00ff00, undercurl: true }, {}, []]],
+      ["flush", []],
+    ]);
+    operations.length = 0;
+    renderer.render(state);
+    expect(operations.filter((operation) => operation.kind === "stroke")).toEqual([
+      { kind: "stroke", strokeStyle: "#00ff00" },
+    ]);
+
+    state.applyRedraw([["hl_attr_define", [1, {}, {}, []]], ["flush", []]]);
+    operations.length = 0;
+    renderer.render(state);
+    expect(renderer.frameStats.decorations).toBe(0);
+    expect(operations.filter((operation) => operation.kind === "stroke")).toEqual([]);
   });
 
   it("repaints only damaged primary-grid cells after the initial frame", () => {

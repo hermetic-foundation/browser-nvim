@@ -50,6 +50,7 @@ export interface RendererFrameStats {
   readonly authoritativeContentCells: number;
   readonly backgroundFills: number;
   readonly decorations: number;
+  readonly drawStyleCacheHits: number;
   readonly fullRender: boolean;
   readonly glyphs: number;
   readonly grids: number;
@@ -69,6 +70,7 @@ function emptyRendererFrameStats(fullRender = false): MutableRendererFrameStats 
     authoritativeContentCells: 0,
     backgroundFills: 0,
     decorations: 0,
+    drawStyleCacheHits: 0,
     fullRender,
     glyphs: 0,
     grids: 0,
@@ -316,6 +318,17 @@ interface AnimatedRowAtlas {
   readonly rowSlots: Map<GridRowSnapshot, number>;
 }
 
+interface CellDrawStyle {
+  readonly highlight: ResolvedHighlight;
+  readonly foreground: number;
+  readonly foregroundCss: string;
+  readonly background: number;
+  readonly backgroundCss: string;
+  readonly decorationCss: string;
+  readonly font: string;
+  readonly decorated: boolean;
+}
+
 export class CanvasGridRenderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly context: CanvasRenderingContext2D;
@@ -338,6 +351,11 @@ export class CanvasGridRenderer {
   private activeFrameStats: MutableRendererFrameStats | null = null;
   private latestFrameStats: RendererFrameStats = emptyRendererFrameStats();
   private readonly animatedRowAtlases = new Map<number, AnimatedRowAtlas>();
+  private readonly cellDrawStyles = new Map<number, CellDrawStyle>();
+  private drawStyleState: NvimGridState | null = null;
+  private drawStylePaletteRevision = -1;
+  private drawStyleForeground = FALLBACK_FOREGROUND;
+  private drawStyleBackground = FALLBACK_BACKGROUND;
 
   public constructor(canvas: HTMLCanvasElement, cursorCanvas: HTMLCanvasElement | null = null) {
     const context = canvas.getContext("2d", { alpha: false });
@@ -451,6 +469,7 @@ export class CanvasGridRenderer {
     const snapshot = state.snapshot();
     const defaultForeground = snapshot.defaultColors?.foreground ?? FALLBACK_FOREGROUND;
     const defaultBackground = snapshot.defaultColors?.background ?? FALLBACK_BACKGROUND;
+    this.prepareDrawStyles(state, defaultForeground, defaultBackground);
     const context = this.context;
     const grid = snapshot.primaryGrid;
     const layouts = resolveGridLayouts(snapshot);
@@ -492,10 +511,10 @@ export class CanvasGridRenderer {
         context.save();
         context.translate(layout.column * this.cellWidth, layout.row * this.lineHeight);
         for (const region of regions) {
-          this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region, defaultBackground);
+          this.drawGridRegionBackgrounds(context, state, placedGrid.rows, region);
         }
         for (const region of regions) {
-          this.drawGridRegionContents(context, state, placedGrid.rows, region, defaultForeground);
+          this.drawGridRegionContents(context, state, placedGrid.rows, region);
         }
         if (animatedView !== undefined) {
           if (this.activeFrameStats !== null) {
@@ -506,14 +525,13 @@ export class CanvasGridRenderer {
             state,
             layout,
             animatedView,
-            defaultForeground,
             defaultBackground,
           );
         }
         context.restore();
       }
       if (this.cursorContext === null) {
-        this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
+        this.drawCursor(context, state, snapshot, layouts, defaultForeground);
       }
     } else if (grid !== null) {
       if (this.activeFrameStats !== null) {
@@ -528,13 +546,13 @@ export class CanvasGridRenderer {
         ? [{ top: 0, bottom: grid.height, left: 0, right: grid.width }]
         : normalizedDirtyRegions(dirtyRegions, grid.width, grid.height);
       for (const region of regions) {
-        this.drawGridRegionBackgrounds(context, state, grid.rows, region, defaultBackground);
+        this.drawGridRegionBackgrounds(context, state, grid.rows, region);
       }
       for (const region of regions) {
-        this.drawGridRegionContents(context, state, grid.rows, region, defaultForeground);
+        this.drawGridRegionContents(context, state, grid.rows, region);
       }
       if (this.cursorContext === null) {
-        this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
+        this.drawCursor(context, state, snapshot, layouts, defaultForeground);
       }
     }
     context.restore();
@@ -554,7 +572,7 @@ export class CanvasGridRenderer {
           );
     this.canvas.dataset.cursorRow = String(cursorPoint?.row ?? -1);
     this.canvas.dataset.physicalLineHeight = String(this.lineHeight * this.pixelRatio);
-    this.renderCursorLayer(state, snapshot, layouts, defaultForeground, defaultBackground);
+    this.renderCursorLayer(state, snapshot, layouts, defaultForeground);
     if (this.activeFrameStats !== null) {
       this.latestFrameStats = { ...this.activeFrameStats };
       this.activeFrameStats = null;
@@ -578,7 +596,6 @@ export class CanvasGridRenderer {
     state: NvimGridState,
     rows: readonly GridRowSnapshot[],
     region: GridRenderRegion,
-    defaultBackground: number,
   ): void {
     context.save();
     this.clipGridRegion(context, region);
@@ -594,7 +611,6 @@ export class CanvasGridRenderer {
         rowIndex,
         region.left,
         region.right,
-        defaultBackground,
         "authoritative",
       );
     }
@@ -606,7 +622,6 @@ export class CanvasGridRenderer {
     state: NvimGridState,
     rows: readonly GridRowSnapshot[],
     region: GridRenderRegion,
-    defaultForeground: number,
   ): void {
     context.save();
     this.clipGridRegion(context, region);
@@ -621,7 +636,7 @@ export class CanvasGridRenderer {
           if (this.activeFrameStats !== null) {
             this.activeFrameStats.authoritativeContentCells += 1;
           }
-          this.drawCellContent(context, state, cell, rowIndex, column, defaultForeground);
+          this.drawCellContent(context, state, cell, rowIndex, column);
         }
       }
     }
@@ -633,7 +648,6 @@ export class CanvasGridRenderer {
     state: NvimGridState,
     layout: ResolvedGridLayout,
     view: AnimatedLineView,
-    defaultForeground: number,
     defaultBackground: number,
   ): void {
     const left = layout.margins.left;
@@ -671,7 +685,6 @@ export class CanvasGridRenderer {
           atlas,
           row,
           visibleRows,
-          defaultForeground,
           defaultBackground,
         );
         if (slot === null) {
@@ -717,7 +730,6 @@ export class CanvasGridRenderer {
         visualRow,
         left,
         right,
-        defaultBackground,
         "animated",
       );
     }
@@ -733,7 +745,7 @@ export class CanvasGridRenderer {
           if (this.activeFrameStats !== null) {
             this.activeFrameStats.animatedContentCells += 1;
           }
-          this.drawCellContent(context, state, cell, visualRow, column, defaultForeground);
+          this.drawCellContent(context, state, cell, visualRow, column);
         }
       }
     }
@@ -800,7 +812,6 @@ export class CanvasGridRenderer {
     atlas: AnimatedRowAtlas,
     row: GridRowSnapshot,
     visibleRows: ReadonlySet<GridRowSnapshot>,
-    defaultForeground: number,
     defaultBackground: number,
   ): number | null {
     const priorSlot = atlas.rowSlots.get(row);
@@ -838,7 +849,6 @@ export class CanvasGridRenderer {
       slot,
       atlas.left,
       atlas.right,
-      defaultBackground,
       "animated",
     );
     for (let column = atlas.left; column < atlas.right; column += 1) {
@@ -847,7 +857,7 @@ export class CanvasGridRenderer {
         if (this.activeFrameStats !== null) {
           this.activeFrameStats.animatedContentCells += 1;
         }
-        this.drawCellContent(context, state, cell, slot, column, defaultForeground);
+        this.drawCellContent(context, state, cell, slot, column);
       }
     }
     if (this.activeFrameStats !== null) {
@@ -863,16 +873,15 @@ export class CanvasGridRenderer {
     visualRow: number,
     left: number,
     right: number,
-    defaultBackground: number,
     kind: "animated" | "authoritative",
   ): void {
-    let runBackground: number | null = null;
+    let runStyle: CellDrawStyle | null = null;
     let runStart = left;
     const flush = (end: number): void => {
-      if (runBackground === null || end <= runStart) {
+      if (runStyle === null || end <= runStart) {
         return;
       }
-      context.fillStyle = colorToCss(runBackground, defaultBackground);
+      context.fillStyle = runStyle.backgroundCss;
       context.fillRect(
         runStart * this.cellWidth,
         visualRow * this.lineHeight,
@@ -887,7 +896,7 @@ export class CanvasGridRenderer {
       const cell = rowSnapshot.cells[column];
       if (cell === undefined) {
         flush(column);
-        runBackground = null;
+        runStyle = null;
         runStart = column + 1;
         continue;
       }
@@ -898,12 +907,10 @@ export class CanvasGridRenderer {
           this.activeFrameStats.authoritativeBackgroundCells += 1;
         }
       }
-      const highlight = this.resolveHighlight(state, cell.highlightId);
-      const rawBackground = highlight.background ?? defaultBackground;
-      const background = blendRgb(rawBackground, defaultBackground, highlight.blend);
-      if (runBackground !== background) {
+      const style = this.resolveDrawStyle(state, cell.highlightId);
+      if (runStyle?.background !== style.background) {
         flush(column);
-        runBackground = background;
+        runStyle = style;
         runStart = column;
       }
     }
@@ -916,17 +923,15 @@ export class CanvasGridRenderer {
     cell: GridCell,
     row: number,
     column: number,
-    defaultForeground: number,
   ): void {
-    const highlight = this.resolveHighlight(state, cell.highlightId);
-    const foreground = highlight.foreground ?? defaultForeground;
+    const style = this.resolveDrawStyle(state, cell.highlightId);
     const x = column * this.cellWidth;
     const y = row * this.lineHeight;
 
     if (!cell.continuation && cell.text.length > 0 && cell.text !== " ") {
-      this.drawGlyph(context, cell.text, x, y, foreground, highlight);
+      this.drawGlyph(context, cell.text, x, y, style);
     }
-    this.drawDecorations(context, x, y, highlight, foreground);
+    this.drawDecorations(context, x, y, style);
   }
 
   private drawGlyph(
@@ -934,16 +939,14 @@ export class CanvasGridRenderer {
     text: string,
     x: number,
     y: number,
-    foreground: number,
-    highlight: ResolvedHighlight,
+    style: CellDrawStyle,
+    foregroundCss = style.foregroundCss,
   ): void {
     if (this.activeFrameStats !== null) {
       this.activeFrameStats.glyphs += 1;
     }
-    const style = highlight.italic ? "italic" : "normal";
-    const weight = highlight.bold ? "700" : "400";
-    context.font = `${style} ${weight} ${FONT_SIZE}px ${FONT_FAMILY}`;
-    context.fillStyle = colorToCss(foreground, FALLBACK_FOREGROUND);
+    context.font = style.font;
+    context.fillStyle = foregroundCss;
     context.fillText(text, x, y + Math.max(0, (this.lineHeight - FONT_SIZE) / 2));
   }
 
@@ -951,26 +954,18 @@ export class CanvasGridRenderer {
     context: CanvasRenderingContext2D,
     x: number,
     y: number,
-    highlight: ResolvedHighlight,
-    foreground: number,
+    style: CellDrawStyle,
   ): void {
-    if (
-      !highlight.underline &&
-      !highlight.undercurl &&
-      !highlight.underdouble &&
-      !highlight.underdotted &&
-      !highlight.underdashed &&
-      !highlight.strikethrough
-    ) {
+    if (!style.decorated) {
       return;
     }
+    const highlight = style.highlight;
     if (this.activeFrameStats !== null) {
       this.activeFrameStats.decorations += 1;
     }
 
-    const color = highlight.special ?? foreground;
     context.save();
-    context.strokeStyle = colorToCss(color, foreground);
+    context.strokeStyle = style.decorationCss;
     context.lineWidth = 1;
 
     if (highlight.strikethrough) {
@@ -1018,7 +1013,6 @@ export class CanvasGridRenderer {
     snapshot: NvimUiSnapshot,
     layouts: readonly ResolvedGridLayout[],
     defaultForeground: number,
-    defaultBackground: number,
   ): void {
     const cursor = snapshot.cursor;
     const grid = cursor === null ? undefined : snapshot.grids.get(cursor.grid);
@@ -1035,17 +1029,13 @@ export class CanvasGridRenderer {
     const mode = snapshot.mode.cursorStyleEnabled ? snapshot.mode.current : null;
     const shape = mode?.cursorShape ?? "block";
     const percentage = Math.max(1, Math.min(100, mode?.cellPercentage ?? (shape === "block" ? 100 : 25)));
-    const cellHighlight = this.resolveHighlight(state, cell.highlightId);
-    const cellForeground = cellHighlight.foreground ?? defaultForeground;
-    const cellBackground = blendRgb(
-      cellHighlight.background ?? defaultBackground,
-      defaultBackground,
-      cellHighlight.blend,
-    );
+    const cellStyle = this.resolveDrawStyle(state, cell.highlightId);
+    const cellForeground = cellStyle.foreground;
+    const cellBackground = cellStyle.background;
     const cursorHighlight =
       mode?.attrId === undefined || mode.attrId === 0
         ? null
-        : this.resolveHighlight(state, mode.attrId);
+        : this.resolveDrawStyle(state, mode.attrId).highlight;
     const cursorColor = cursorHighlight?.background ?? cellForeground;
     const x = (layout.column + cursor.column) * this.cellWidth;
     const y = (layout.row + cursor.row) * this.lineHeight;
@@ -1069,7 +1059,14 @@ export class CanvasGridRenderer {
       context.fillRect(x, y, this.cellWidth, this.lineHeight);
       if (!cell.continuation && cell.text.trim().length > 0) {
         const inverseForeground = cursorHighlight?.foreground ?? cellBackground;
-        this.drawGlyph(context, cell.text, x, y, inverseForeground, cellHighlight);
+        this.drawGlyph(
+          context,
+          cell.text,
+          x,
+          y,
+          cellStyle,
+          colorToCss(inverseForeground, FALLBACK_FOREGROUND),
+        );
       }
     }
     context.restore();
@@ -1080,7 +1077,6 @@ export class CanvasGridRenderer {
     snapshot: NvimUiSnapshot,
     layouts: readonly ResolvedGridLayout[],
     defaultForeground: number,
-    defaultBackground: number,
   ): void {
     const context = this.cursorContext;
     const canvas = this.cursorCanvas;
@@ -1094,14 +1090,64 @@ export class CanvasGridRenderer {
     context.restore();
     context.save();
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-    this.drawCursor(context, state, snapshot, layouts, defaultForeground, defaultBackground);
+    this.drawCursor(context, state, snapshot, layouts, defaultForeground);
     context.restore();
   }
 
-  private resolveHighlight(state: NvimGridState, id: number): ResolvedHighlight {
+  private prepareDrawStyles(
+    state: NvimGridState,
+    defaultForeground: number,
+    defaultBackground: number,
+  ): void {
+    if (
+      this.drawStyleState !== state ||
+      this.drawStylePaletteRevision !== state.paletteRevision ||
+      this.drawStyleForeground !== defaultForeground ||
+      this.drawStyleBackground !== defaultBackground
+    ) {
+      this.cellDrawStyles.clear();
+      this.drawStyleState = state;
+      this.drawStylePaletteRevision = state.paletteRevision;
+      this.drawStyleForeground = defaultForeground;
+      this.drawStyleBackground = defaultBackground;
+    }
+  }
+
+  private resolveDrawStyle(state: NvimGridState, id: number): CellDrawStyle {
+    const cached = this.cellDrawStyles.get(id);
+    if (cached !== undefined) {
+      if (this.activeFrameStats !== null) {
+        this.activeFrameStats.drawStyleCacheHits += 1;
+      }
+      return cached;
+    }
     if (this.activeFrameStats !== null) {
       this.activeFrameStats.highlightLookups += 1;
     }
-    return state.resolveHighlight(id);
+    const highlight = state.resolveHighlight(id);
+    const foreground = highlight.foreground ?? this.drawStyleForeground;
+    const background = blendRgb(
+      highlight.background ?? this.drawStyleBackground,
+      this.drawStyleBackground,
+      highlight.blend,
+    );
+    const style = {
+      highlight,
+      foreground,
+      foregroundCss: colorToCss(foreground, FALLBACK_FOREGROUND),
+      background,
+      backgroundCss: colorToCss(background, this.drawStyleBackground),
+      decorationCss: colorToCss(highlight.special ?? foreground, foreground),
+      font: `${highlight.italic ? "italic" : "normal"} ${highlight.bold ? "700" : "400"} ${FONT_SIZE}px ${FONT_FAMILY}`,
+      decorated:
+        highlight.underline ||
+        highlight.undercurl ||
+        highlight.underdouble ||
+        highlight.underdotted ||
+        highlight.underdashed ||
+        highlight.strikethrough,
+    };
+    this.cellDrawStyles.set(id, style);
+    return style;
   }
 }

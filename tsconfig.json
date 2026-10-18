@@ -23,6 +23,7 @@
     "launcher/**/*.ts",
     "server/**/*.ts",
     "shared/**/*.ts",
+    "scripts/**/*.ts",
     "tests/**/*.ts",
     "eslint.config.js",
     "playwright.config.ts",

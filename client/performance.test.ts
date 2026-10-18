@@ -17,6 +17,7 @@ const render: RendererFrameStats = {
   glyphs: 90,
   grids: 2,
   highlightLookups: 362,
+  drawStyleCacheHits: 0,
 };
 
 describe("frame performance monitor", () => {

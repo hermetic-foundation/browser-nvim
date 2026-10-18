@@ -53,7 +53,9 @@ test("profiles animation cadence and canvas work", async ({ page }, testInfo) =>
   expect(animated.some((sample) => sample.render.animatedBackgroundCells > 0)).toBe(true);
   expect(animated.some((sample) => sample.render.animatedCacheBuilds > 0)).toBe(true);
   expect(animated.some((sample) => sample.render.animatedCacheHits > 0)).toBe(true);
-  expect(animated.some((sample) => sample.render.highlightLookups > 0)).toBe(true);
+  expect(animated.some((sample) => sample.render.drawStyleCacheHits > 0)).toBe(true);
+  // Once the palette is prepared, cell count must not multiply highlight work.
+  expect(animated.every((sample) => sample.render.highlightLookups < 32)).toBe(true);
   expect(
     animated.filter((sample) => sample.render.animatedCacheBuilds > 0).every((sample) => {
       const paintedCells =
